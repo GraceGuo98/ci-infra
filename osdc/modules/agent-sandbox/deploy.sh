@@ -47,6 +47,15 @@ cleanup() {
 trap cleanup EXIT
 
 NAMESPACE=ai-sandbox
+# --- Quota preflight: render once, before image pushes or cluster mutations ---
+# Resource values are final after Kustomize; the substitutions below change only
+# image/config strings. Reuse this exact render for apply so validation cannot read
+# one tree and deploy another. Only steady full load blocks by default; additional
+# headroom scenarios remain visible diagnostics pending a maintainer policy decision.
+BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/")
+printf '%s\n' "$BASE_MANIFESTS" | uv run "$MODULE_DIR/scripts/python/validate_quota.py" -
+
+# --- Cluster configuration ---
 BUCKET_CFG=$(uv run "$CFG" "$CLUSTER" state_bucket)
 # Bedrock model for /run. Required: without it the agent clones but every task
 # returns errors.bedrock="no model configured".
@@ -252,7 +261,7 @@ kubectl wait --for=condition=Established --timeout=2m \
 
 # --- Apply manifests (substitute both images, region, model, role ARN, API CIDR, DNS) ---
 echo "[agent-sandbox] Applying base manifests (task image: ${AGENT_IMAGE}, dispatcher: ${DISPATCHER_IMAGE}, default model: ${BEDROCK_DEFAULT_MODEL_ID})..."
-kubectl kustomize "$MODULE_DIR/kubernetes/base/" \
+printf '%s\n' "$BASE_MANIFESTS" \
   | sed -e "s|__AGENT_IMAGE__|${AGENT_IMAGE}|g" \
     -e "s|__DISPATCHER_IMAGE__|${DISPATCHER_IMAGE}|g" \
     -e "s|__AWS_REGION__|${REGION}|g" \

@@ -1968,6 +1968,11 @@ _configure-harbor-projects:
 # TESTING
 # ============================================================================
 
+# Offline agent-sandbox budget check (no kubeconfig, AWS, or cluster API calls).
+# Pass --require-scenario <name> to also enforce a diagnostic reserve scenario.
+validate-agent-sandbox-quota *args:
+    kubectl kustomize "{{UPSTREAM}}/modules/agent-sandbox/kubernetes/base/" | uv run "{{UPSTREAM}}/modules/agent-sandbox/scripts/python/validate_quota.py" - {{args}}
+
 # Run all tests across the project
 test:
     #!/usr/bin/env bash

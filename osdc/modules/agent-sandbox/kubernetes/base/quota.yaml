@@ -1,8 +1,7 @@
 # The concurrency ceiling, and the thing that stops a caller loop spending money.
 #
-# /run is unauthenticated — any pod in arc-runners can call it — and each call creates a
-# task pod. Without a cap, a loop turns into pending pods, Karpenter turns pending pods into
-# ai-sandbox nodes, and nothing stops until an AWS quota does. The dispatcher's own
+# Each accepted /run can acquire a sandbox pod. Without a cap, a caller loop can drive
+# node provisioning until an AWS quota does. The dispatcher's own
 # MAX_CONCURRENT_TASKS gives a caller a clean 429; this is the bound that holds even if
 # a dispatcher is buggy or someone runs a second one.
 #
@@ -12,14 +11,22 @@
 # 12 slots is 4 fleet nodes at 3
 # per node.
 #
-# EVERY key carries rollout headroom on top of that, not just cpu. Three Deployments
-# surge by one pod each (maxSurge 1 / maxUnavailable 0) and the jwks-refresher CronJob
-# can fire during a deploy, so the steady figures below need room for ~4 extra pods:
+# These are declared budgets, not an upper bound on live usage. With the current
+# zero-replica warm pool, steady full load consumes:
 #
-#   pods                       12 + 2 + 2 + 2 = 18 steady, + 4 surge/refresher -> 24
-#   requests.cpu               24 + 0.4 + 0.2 + 0.1 = 24.7, + 350m of surge     -> 26
-#   limits.cpu                 24 + 1 + 1 + 1 = 27, + 500m for one surge        -> 28
-#   limits.ephemeral-storage   240 + 2 + 0 + 2 = 244Gi, + 3Gi of surge          -> 248Gi
+#   pods: 18                  requests.cpu: 24.7      limits.cpu: 27
+#   requests.memory: 48Gi + 896Mi                     limits.memory: 50Gi
+#   requests.ephemeral-storage: 242Gi + 512Mi          limits.ephemeral-storage: 244Gi
+#
+# A dispatcher surge + one JWKS refresh fits at steady task concurrency. Concurrent
+# surges of all three Deployments + two refresh Jobs do NOT: limits.cpu needs 28.9,
+# limits.memory 51Gi + 256Mi. Surge dispatchers can also accept additional tasks, and
+# completed tasks can release dispatcher slots before old sandboxes release quota.
+# WarmPool replicas add standby pods on top of the active task budget.
+#
+# Run `just validate-agent-sandbox-quota` for all seven dimensions from the rendered
+# manifests. Only steady full load blocks by default; --require-scenario can enforce
+# an explicitly chosen reserve policy. Do not silently increase quota to make it pass.
 #
 # Getting this wrong is nasty rather than loud: at 12 running tasks a deploy cannot
 # create its surge pod and the rollout stalls, and a task claim over quota is CREATED with
