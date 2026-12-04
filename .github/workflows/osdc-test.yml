@@ -54,5 +54,8 @@ jobs:
       - name: Install Python dependencies
         run: uv sync
 
+      - name: Validate agent-sandbox quota
+        run: just validate-agent-sandbox-quota
+
       - name: Run tests
         run: just test

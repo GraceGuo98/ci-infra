@@ -136,7 +136,9 @@ def surge_count(spec: dict) -> int:
     surge = strategy.get("rollingUpdate", {}).get("maxSurge", "25%")
     if isinstance(surge, str) and re.fullmatch(r"\d+%", surge):
         return (replicas * int(surge[:-1]) + 99) // 100
-    return _count(surge, "maxSurge") if replicas else 0
+    # Scaling to zero must not hide an invalid rollout configuration.
+    surge = _count(surge, "maxSurge")
+    return surge if replicas else 0
 
 
 @dataclass(frozen=True)

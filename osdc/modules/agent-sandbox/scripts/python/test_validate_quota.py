@@ -151,6 +151,8 @@ def test_all_deficits_are_reported_without_mutating_input(documents, capsys):
         ({"strategy": {"rollingUpdate": {"maxSurge": 2}}}, 2),
         ({"strategy": {"rollingUpdate": {"maxSurge": 0}}}, 0),
         ({"replicas": 0, "strategy": {"rollingUpdate": {"maxSurge": 2}}}, 0),
+        ({"replicas": 0, "strategy": {"rollingUpdate": {"maxSurge": "25%"}}}, 0),
+        ({"replicas": 3, "strategy": {"rollingUpdate": {"maxSurge": "34%"}}}, 2),
     ],
 )
 def test_surge_rounding(spec, expected):
@@ -169,6 +171,24 @@ def test_surge_rounding(spec, expected):
 def test_invalid_surge(spec):
     with pytest.raises(ValueError, match=r"replicas|strategy|maxSurge"):
         surge_count(spec)
+
+
+@pytest.mark.parametrize("replicas", [0, 2])
+@pytest.mark.parametrize("surge", [-1, True, False, 0.5, None, "bad", "1", "-1%", "1.5%", {}])
+def test_surge_validation_independent_of_replicas(replicas, surge):
+    spec = {"replicas": replicas, "strategy": {"rollingUpdate": {"maxSurge": surge}}}
+    with pytest.raises(ValueError, match="maxSurge"):
+        surge_count(spec)
+
+
+def test_cli_rejects_invalid_surge_when_scaled_to_zero(documents, capsys):
+    dispatcher = resource(documents, "Deployment", "sandbox-dispatcher")["spec"]
+    dispatcher["replicas"] = 0
+    dispatcher["strategy"]["rollingUpdate"]["maxSurge"] = -1
+    code, out = run_cli(documents, capsys)
+    assert code == 2
+    assert "maxSurge" in out.err
+    assert "PASS" not in out.out
 
 
 def test_multiple_containers_and_request_defaults():
