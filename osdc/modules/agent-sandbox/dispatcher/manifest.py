@@ -39,10 +39,56 @@ CHECK_CONCLUSIONS = frozenset({"success", "failure", "neutral"})
 RUNNER_ENVIRONMENTS = frozenset({"self-hosted", "github-hosted"})
 # GitHub's own limits: a comment body and a check-run summary are both capped near 64 KiB.
 MAX_EFFECT_BYTES = 65536
+# What a manifest may raise its input-file limits to. The dispatcher holds a task's inputs
+# in memory from the upload until they are written to the pod, one task per slot, so the
+# ceiling times MAX_CONCURRENT_TASKS (6) must stay well inside its 512Mi limit.
+MAX_INPUT_FILES_CEILING = 256
+MAX_INPUT_BYTES_CEILING = 8 * 1024 * 1024
+# The same for a task's output files, which the dispatcher holds from the end of the run
+# until the /run response is sent: 6 x (8 + 32) MiB stays far inside 512Mi.
+MAX_OUTPUT_BYTES_CEILING = 32 * 1024 * 1024
+# Trusted files: a path in the cloned repository, and where under the task's home it goes.
+# Plain components only, so neither side can climb out of where it belongs.
+# A task's deadline, its whole budget from the request to the result: the default, and the
+# most a manifest may set (about 35 minutes, the time PR review allows a review). kube.TASK_DEADLINE_S, the sandboxd and claim ceiling, must
+# be at least the maximum.
+DEFAULT_DEADLINE_S = 900
+MAX_DEADLINE_S = 2100
+TRUSTED_PATH_RE = re.compile(r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]+)*")
+MAX_TRUSTED_FILES = 16
 
 
 class ManifestError(ValueError):
     """A manifest is malformed or carries a key the schema does not define."""
+
+
+@dataclass(frozen=True)
+class InputLimits:
+    """How many files a caller may send with /run, and how large. The defaults fit
+    PR review's inputs (diff, changed-file list, comments, interdiff) with room to spare."""
+
+    max_count: int = 32
+    max_bytes: int = 1024 * 1024  # one file
+    max_total_bytes: int = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class TrustedFile:
+    """A file or directory taken from the DEFAULT branch of the cloned repository, never
+    from the ref under review, and put at `to` under the task's home directory: the
+    pr-review skills, say, at .claude/skills/pr-review. Reviewed code on the default
+    branch is what the manifest trusts; a pull request cannot change it."""
+
+    path: str
+    to: str
+
+
+@dataclass(frozen=True)
+class OutputLimits:
+    """How much a task may return as files from /workspace/outputs. The default leaves
+    room for PR review's transcript, the largest file it returns."""
+
+    max_total_bytes: int = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -87,6 +133,15 @@ class Manifest:
     # Runners a caller may run on. Self-hosted by default, because /run is reachable only
     # from the OSDC arc-runners until there is a public endpoint.
     runner_environments: frozenset[str] = frozenset({"self-hosted"})
+    # Files a caller may send with /run (sandbox.input_files).
+    input_limits: InputLimits = InputLimits()
+    # Files a task may return (sandbox.output_files).
+    output_limits: OutputLimits = OutputLimits()
+    # Files the task gets from the default branch (sandbox.trusted_files).
+    trusted_files: tuple[TrustedFile, ...] = ()
+    # Seconds from the request to the result, waiting for a pod included
+    # (sandbox.deadline_seconds).
+    deadline_s: int = DEFAULT_DEADLINE_S
 
 
 def _mapping(value, where: str, allowed: set[str], required: set[str]) -> dict:
@@ -130,6 +185,53 @@ def _client_repo(entry, where: str) -> ClientRepo:
         repository_id=_string(entry["repository_id"], f"{where}.repository_id", ID_RE),
         repository_owner_id=_string(entry["repository_owner_id"], f"{where}.repository_owner_id", ID_RE),
     )
+
+
+def _limit(value, where: str, ceiling: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= ceiling:
+        raise ManifestError(f"{where}: must be an integer in 1..{ceiling}")
+    return value
+
+
+def _input_limits(value, where: str) -> InputLimits:
+    keys = {"max_count", "max_bytes", "max_total_bytes"}
+    region = _mapping(value, where, keys, set())
+    default = InputLimits()
+    limits = InputLimits(
+        max_count=_limit(region.get("max_count", default.max_count), f"{where}.max_count", MAX_INPUT_FILES_CEILING),
+        max_bytes=_limit(region.get("max_bytes", default.max_bytes), f"{where}.max_bytes", MAX_INPUT_BYTES_CEILING),
+        max_total_bytes=_limit(
+            region.get("max_total_bytes", default.max_total_bytes), f"{where}.max_total_bytes", MAX_INPUT_BYTES_CEILING
+        ),
+    )
+    if limits.max_bytes > limits.max_total_bytes:
+        raise ManifestError(f"{where}: max_bytes is larger than max_total_bytes")
+    return limits
+
+
+def _output_limits(value, where: str) -> OutputLimits:
+    region = _mapping(value, where, {"max_total_bytes"}, set())
+    total = region.get("max_total_bytes", OutputLimits().max_total_bytes)
+    return OutputLimits(max_total_bytes=_limit(total, f"{where}.max_total_bytes", MAX_OUTPUT_BYTES_CEILING))
+
+
+def _trusted_files(value, where: str) -> tuple[TrustedFile, ...]:
+    if not isinstance(value, list):
+        raise ManifestError(f"{where}: expected a list")
+    if len(value) > MAX_TRUSTED_FILES:
+        raise ManifestError(f"{where}: at most {MAX_TRUSTED_FILES} entries")
+    entries = []
+    for i, entry in enumerate(value):
+        region = _mapping(entry, f"{where}[{i}]", {"path", "to"}, {"path", "to"})
+        entries.append(
+            TrustedFile(
+                path=_string(region["path"], f"{where}[{i}].path", TRUSTED_PATH_RE),
+                to=_string(region["to"], f"{where}[{i}].to", TRUSTED_PATH_RE),
+            )
+        )
+    if len({e.to for e in entries}) != len(entries):
+        raise ManifestError(f"{where}: two entries go to the same place")
+    return tuple(entries)
 
 
 def _effect(entry, where: str) -> EffectSpec:
@@ -194,7 +296,18 @@ def parse(document, expected_name: str) -> Manifest:
         model_region = _mapping(top["model"], f"{name}.model", {"id"}, {"id"})
         model = _string(model_region["id"], f"{name}.model.id", allow_empty=True)
 
-    sandbox = _mapping(top["sandbox"], f"{name}.sandbox", {"repos"}, {"repos"})
+    sandbox = _mapping(
+        top["sandbox"],
+        f"{name}.sandbox",
+        {"repos", "input_files", "output_files", "trusted_files", "deadline_seconds"},
+        {"repos"},
+    )
+    input_limits = _input_limits(sandbox.get("input_files", {}), f"{name}.sandbox.input_files")
+    output_limits = _output_limits(sandbox.get("output_files", {}), f"{name}.sandbox.output_files")
+    trusted_files = _trusted_files(sandbox.get("trusted_files", []), f"{name}.sandbox.trusted_files")
+    deadline = sandbox.get("deadline_seconds", DEFAULT_DEADLINE_S)
+    if isinstance(deadline, bool) or not isinstance(deadline, int) or not 300 <= deadline <= MAX_DEADLINE_S:
+        raise ManifestError(f"{name}.sandbox.deadline_seconds: must be an integer in 300..{MAX_DEADLINE_S}")
 
     effects: tuple[EffectSpec, ...] = ()
     if "capabilities" in top:
@@ -217,6 +330,10 @@ def parse(document, expected_name: str) -> Manifest:
         sandbox_repos=tuple(_string_list(sandbox["repos"], f"{name}.sandbox.repos", REPO_RE)),
         effects=effects,
         runner_environments=runners,
+        input_limits=input_limits,
+        output_limits=output_limits,
+        trusted_files=trusted_files,
+        deadline_s=deadline,
     )
 
 

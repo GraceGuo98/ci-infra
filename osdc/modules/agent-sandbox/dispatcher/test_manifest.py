@@ -247,3 +247,101 @@ def test_the_dispatcher_mounts_the_manifests_where_the_loader_looks():
     volume = next(v for v in pod["volumes"] if v.get("configMap", {}).get("name") == "agent-capabilities")
     mount = next(m for m in pod["containers"][0]["volumeMounts"] if m["name"] == volume["name"])
     assert Path(mount["mountPath"]) == manifest.MANIFEST_DIR
+
+
+def test_input_files_default_to_the_documented_limits():
+    assert manifest.parse(GOOD, "example").input_limits == manifest.InputLimits(32, 1024 * 1024, 4 * 1024 * 1024)
+
+
+def test_input_files_may_be_set_in_part_and_up_to_the_ceiling():
+    region = {"max_count": manifest.MAX_INPUT_FILES_CEILING, "max_total_bytes": manifest.MAX_INPUT_BYTES_CEILING}
+    limits = manifest.parse(mutated("sandbox.input_files", region), "example").input_limits
+    assert limits == manifest.InputLimits(
+        max_count=manifest.MAX_INPUT_FILES_CEILING,
+        max_bytes=manifest.InputLimits().max_bytes,
+        max_total_bytes=manifest.MAX_INPUT_BYTES_CEILING,
+    )
+
+
+@pytest.mark.parametrize(
+    ("region", "match"),
+    [
+        ({"max_count": 0}, "max_count: must be an integer"),
+        ({"max_count": manifest.MAX_INPUT_FILES_CEILING + 1}, "max_count: must be an integer"),
+        ({"max_count": True}, "max_count: must be an integer"),
+        ({"max_bytes": "1"}, "max_bytes: must be an integer"),
+        ({"max_total_bytes": manifest.MAX_INPUT_BYTES_CEILING + 1}, "max_total_bytes: must be an integer"),
+        ({"max_bytes": 2048, "max_total_bytes": 1024}, "max_bytes is larger than max_total_bytes"),
+        ({"max_files": 3}, "unknown key"),
+        ([], "expected a mapping"),
+    ],
+)
+def test_input_files_out_of_range_or_misspelled_are_errors(region, match):
+    """The ceilings exist because the dispatcher holds a task's inputs in memory."""
+    with pytest.raises(ManifestError, match=match):
+        manifest.parse(mutated("sandbox.input_files", region), "example")
+
+
+def test_output_files_default_to_16_mib_and_may_rise_to_the_ceiling():
+    assert manifest.parse(GOOD, "example").output_limits == manifest.OutputLimits(16 * 1024 * 1024)
+    region = {"max_total_bytes": manifest.MAX_OUTPUT_BYTES_CEILING}
+    assert manifest.parse(mutated("sandbox.output_files", region), "example").output_limits.max_total_bytes == (
+        manifest.MAX_OUTPUT_BYTES_CEILING
+    )
+
+
+@pytest.mark.parametrize(
+    ("region", "match"),
+    [
+        ({"max_total_bytes": manifest.MAX_OUTPUT_BYTES_CEILING + 1}, "must be an integer"),
+        ({"max_total_bytes": 0}, "must be an integer"),
+        ({"max_count": 1}, "unknown key"),
+    ],
+)
+def test_output_files_out_of_range_or_misspelled_are_errors(region, match):
+    with pytest.raises(ManifestError, match=match):
+        manifest.parse(mutated("sandbox.output_files", region), "example")
+
+
+def test_trusted_files_map_a_repository_path_to_a_place_under_home():
+    region = [{"path": ".agents/skills/pr-review", "to": ".claude/skills/pr-review"}]
+    m = manifest.parse(mutated("sandbox.trusted_files", region), "example")
+    assert m.trusted_files == (manifest.TrustedFile(".agents/skills/pr-review", ".claude/skills/pr-review"),)
+    assert manifest.parse(GOOD, "example").trusted_files == ()
+
+
+@pytest.mark.parametrize(
+    ("region", "match"),
+    [
+        ([{"path": "../x", "to": "a"}], "path"),
+        ([{"path": "a", "to": "/etc/a"}], "to"),
+        ([{"path": "a/./b", "to": "a"}], "path"),
+        ([{"path": "a", "to": "b/.."}], "to"),
+        ([{"path": "a b", "to": "a"}], "path"),
+        ([{"path": "", "to": "a"}], "path"),
+        ([{"path": "a"}], "missing key"),
+        ([{"path": "a", "to": "b", "mode": 1}], "unknown key"),
+        ([{"path": "a", "to": "b"}, {"path": "c", "to": "b"}], "same place"),
+        ([{"path": f"p{i}", "to": f"t{i}"} for i in range(17)], "at most 16"),
+        ({"path": "a", "to": "b"}, "expected a list"),
+    ],
+)
+def test_trusted_files_must_be_plain_paths(region, match):
+    with pytest.raises(ManifestError, match=match):
+        manifest.parse(mutated("sandbox.trusted_files", region), "example")
+
+
+def test_the_deadline_defaults_to_900_seconds_and_may_rise_to_35_minutes():
+    assert manifest.parse(GOOD, "example").deadline_s == manifest.DEFAULT_DEADLINE_S == 900
+    m = manifest.parse(mutated("sandbox.deadline_seconds", manifest.MAX_DEADLINE_S), "example")
+    assert m.deadline_s == 2100
+
+
+@pytest.mark.parametrize("value", [299, 2101, True, "900", 900.0])
+def test_a_deadline_out_of_range_is_an_error(value):
+    with pytest.raises(ManifestError, match="deadline_seconds"):
+        manifest.parse(mutated("sandbox.deadline_seconds", value), "example")
+
+
+def test_the_pr_review_manifest_allows_the_review_its_35_minutes():
+    assert manifest.load_dir(CAPABILITIES)["ciforge-pr-review"].deadline_s == 2100

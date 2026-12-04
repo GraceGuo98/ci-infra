@@ -65,8 +65,14 @@ N task pods, 3 fit per fleet node, and a pending pod adds one. The ceiling is
 ## Endpoints
 
 - `GET /healthz` → `{"status":"ok","in_flight":int,"capacity":int}`
-- `POST /run` body `{"manifest"?,"repo"?,"ref"?,"pr"?,"base"?,"task"?,"wait"?}` →
-  `{"task_id":str,"cloned":bool,"head_sha":str,"file_count":int,"top_level":[str],"report":str,"errors":{…}}`,
+- `POST /run` body `{"manifest"?,"repo"?,"ref"?,"pr"?,"base"?,"task"?,"wait"?}` → an
+  envelope the dispatcher builds,
+  `{"task_id":str,"state":"done","errors":{…},"effects"?:[…],"inputs":[…],"outputs":[…],"result":{…}}`.
+  Every top-level key is the dispatcher's: `errors` are its own (`dispatch`, `task`,
+  `outputs`, `effects`), `effects` the proposals that passed screening, `inputs` and
+  `outputs` each file's `name`, `bytes` and `sha256`. What the task printed is under
+  `result`, so nothing it prints can stand in for those:
+  `{"cloned":bool,"head_sha":str,"file_count":int,"top_level":[str],"report":str,"errors":{…}}`,
   plus `"pr":int` echoed back when the request carried one, and `changed_files`,
   `changed_files_total` and `diff_truncated` when `base` is given. Name lists are cut to
   256 KiB each (`top_level_total` / `changed_files_total` carry the real counts) so the
@@ -77,7 +83,8 @@ N task pods, 3 fit per fleet node, and a pending pod adds one. The ceiling is
   The model works in a loop (`agent/agent_loop.py`) with three read-only tools over the
   checked-out commit — `list_dir`, `read_file`, `search` — until it answers, or 24 turns
   or 600 s run out (`errors.agent`). The 600 s shrinks to what is left of the task's own
-  deadline (`TASK_DEADLINE_S`, passed to the task as `SANDBOX_DEADLINE`, less 30 s), so
+  deadline (the manifest's `sandbox.deadline_seconds`, 900 s by default and at most
+  2100 s, passed to the task as `SANDBOX_DEADLINE`, less 30 s), so
   time lost before the loop no longer lets the loop itself run into the task deadline. It
   does not protect the stages before the loop, and a node clock more than 30 s off can
   defeat the margin. Tools also stop, and the model is told
@@ -120,9 +127,36 @@ N task pods, 3 fit per fleet node, and a pending pod adds one. The ceiling is
   Karpenter node. `"wait": false` returns `202 {"task_id"}` instead.
   `top_level` is the clone's real top-level listing, which is also fed to the
   model — an empty one means the report was not grounded in the repo.
-- `GET /status/<task_id>?manifest=<name>` → `{"state":"running"}` or
-  `{"state":"done", …result}`. Results are kept in memory for an hour after the task
-  finishes. A task is owned by its caller *and* manifest; one belonging to anyone else
+- **Input files.** `POST /run` also takes `multipart/form-data`: the JSON request above
+  as the first part, named `request` (same 64 KiB cap), then one part named `file` per
+  input file, each with a plain `filename` (`[A-Za-z0-9][A-Za-z0-9._-]*`, at most 128
+  characters, no directories). Before the task starts, the dispatcher writes each one to
+  `/workspace/inputs/<filename>` in the task pod through `sandboxd`'s file API (`:8080`),
+  so files are not bound by env or argument limits. The manifest's `sandbox.input_files`
+  caps them: by default 32 files, 1 MiB each, 4 MiB in all. They are checked as they are
+  read, after the caller is authorized and a slot is reserved (so the slot count bounds
+  the memory uploads hold); a file past a cap is a `413`, and the rest of the body is read
+  and dropped so the client still gets the answer. Each file's sha256 is logged with the
+  task.
+
+  ```
+  curl -fsS -m 900 "$SANDBOX/run" -H "Authorization: Bearer $(token)" \
+    -F 'request={"manifest":"ciforge-experiments","task":"Review /workspace/inputs/pr.diff"}' \
+    -F 'file=@pr.diff'
+  ```
+- **Output files.** Anything the task writes under `/workspace/outputs` comes back with a
+  waited `/run`. After the run (whatever its outcome, so a failed run's transcript is
+  still there), the dispatcher lists that directory and reads each file through
+  `sandboxd`'s file API, in name order, under the manifest's `sandbox.output_files` cap
+  (16 MiB in all by default, at most 128 files, names of plain path components). The task
+  stops 60 s before the deadline to leave time for this. What could not be collected is
+  said in `errors.outputs`; it does not block effects. With `Accept: multipart/form-data`
+  the response is multipart: the envelope as a part named `envelope`, then one part named
+  `file` per output, its `filename` the path under `outputs/`. Without it, the envelope
+  lists the files but carries no bytes. Nothing is kept after the response: a
+  `"wait": false` caller can see the list on `/status` but not the bytes.
+- `GET /status/<task_id>?manifest=<name>` → `{"state":"running"}` or the envelope, without
+  file bytes. Results are kept in memory for an hour after the task finishes. A task is owned by its caller *and* manifest; one belonging to anyone else
   answers `404`, not `403`, so the endpoint does not confirm that other tasks exist.
 
 ## Who may call, and what a call can do
@@ -147,6 +181,16 @@ model:
   id: us.anthropic.claude-opus-5-5   # optional; empty = the dispatcher's default
 sandbox:
   repos: [pytorch/ciforge, pytorch/pytorch]   # repos the task may clone; first = default
+  input_files:               # optional; these are the defaults
+    max_count: 32
+    max_bytes: 1048576       # one file
+    max_total_bytes: 4194304
+  output_files:              # optional; the default
+    max_total_bytes: 16777216
+  deadline_seconds: 900      # optional, 300..2100: from the request to the result
+  trusted_files:             # optional: from the DEFAULT branch, to a place under $HOME
+    - path: .agents/skills/pr-review
+      to: .claude/skills/pr-review
 ```
 
 **The manifest is the trust anchor, not the client.** A manifest changes only through a
@@ -272,10 +316,12 @@ Nothing per-task is in the pod spec, so a pod the controller replaces has nothin
 re-run. If the dispatcher dies mid-task, the call drops and `sandboxd` kills the task; the
 claim expires at its `shutdownTime`.
 
-`sandboxd` runs whatever it is sent, so who can reach it is the boundary:
+`sandboxd` runs whatever it is sent, and its file API on `:8080` reads and writes
+anywhere under `/workspace`, so who can reach it is the boundary:
 
-- **Network:** `sandbox-task-ingress` admits only the dispatcher, on `:9090`.
-- **Token:** `sandboxd` requires a bearer token. The pod spec carries only its SHA-256
+- **Network:** `sandbox-task-ingress` admits only the dispatcher, on `:9090` (processes)
+  and `:8080` (files). The pod never connects to the dispatcher.
+- **Token:** `sandboxd` requires a bearer token on both ports. The pod spec carries only its SHA-256
   digest (in the template); the dispatcher reads the token from the `sandboxd-token`
   Secret, which `deploy.sh` mints on first deploy. One token for all task pods, because a
   warm pod exists before its task. Each call does hand the token to that pod's `sandboxd`,
@@ -299,7 +345,8 @@ token() {   # a fresh one per call: they expire within minutes
   curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
     "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=agent-service" | jq -r .value
 }
-# -m 900: the call waits for the task, and a cold fleet waits for a Karpenter node.
+# -m 900: the call waits for the task, and a cold fleet waits for a Karpenter node. Use
+# more under a manifest whose sandbox.deadline_seconds is longer than the 900 s default.
 curl -fsS -m 900 -X POST "$SANDBOX/run" -H "Authorization: Bearer $(token)" \
   -H 'Content-Type: application/json' \
   -d '{"manifest":"ciforge-experiments","ref":"main","task":"Summarize the build layout"}'
@@ -361,7 +408,8 @@ granted but not routed fetches anonymously and 404s, routed but not allowlisted 
 ## Calling it from a workflow
 
 `action/` is a composite action that mints the job's OIDC token, calls `/run` under a
-manifest, and exposes `task-id`, `report` and `result-file` as outputs. It retries only a
+manifest, and exposes `task-id`, `report`, `result-file` (the envelope as JSON) and, on a
+waited run, `outputs-dir`, `conclusion`, `execution_file` and `structured_output`. It retries only a
 `429` (jittered backoff under `max-wait` seconds), never a failure after the task was
 admitted. Pin it by commit sha; it runs with the calling job's identity.
 
@@ -380,14 +428,57 @@ steps:
   # log, where a line starting with `::` would be read as a workflow command. Read it
   # from the result file: Linux caps one environment variable at 128 KiB, and a long
   # report passed through `env:` would stop the step from starting.
-  - run: jq -r .report "$RESULT_FILE" >> "$GITHUB_STEP_SUMMARY"
+  - run: jq -r .result.report "$RESULT_FILE" >> "$GITHUB_STEP_SUMMARY"
     env:
       RESULT_FILE: ${{ steps.sandbox.outputs.result-file }}
+```
+
+Input files go up with `input-files` (runner paths, one per line; each lands at
+`/workspace/inputs/<basename>`). On a waited run the files the task left in
+`/workspace/outputs` come back to `outputs-dir` (a fresh directory under `RUNNER_TEMP` by
+default; one you name must be empty), each checked against the size and sha256 the
+envelope lists. The action also sets claude-code-base-action's outputs from them, so a
+workflow can swap that action for this one without changing later steps: `conclusion`,
+`execution_file` (the task's `execution.json`) and `structured_output` (the JSON in its
+`structured_output.json`).
+
+```yaml
+  - uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@<sha>
+    id: review
+    with:
+      manifest: ciforge-pr-review
+      ref: ${{ needs.prepare.outputs.head_sha }}
+      input-files: |
+        /tmp/pr-diff.txt
+        /tmp/pr-comments.json
+      task: Review the change described in /workspace/inputs.
+  - run: jq . "${{ steps.review.outputs.execution_file }}" > /dev/null
 ```
 
 To review a pull request, pass its head sha as `ref` (or `refs/pull/<n>/head`, the ref
 the dispatcher checks out when given a `pr` number) and the merge base as `base`, so the
 agent is given the diff.
+
+## The task's filesystem, and trusted files
+
+`sandboxd`'s root is `/workspace`. The repository is checked out at `/workspace/repo`;
+input files arrive in `/workspace/inputs`; whatever the task leaves in
+`/workspace/outputs` is returned; and the task process starts in `/workspace/run`, which
+is empty. Keeping the working directory apart from the checkout means settings the
+reviewed code ships for an agent harness (its own `.claude/`, say) are not picked up as
+the harness's own.
+
+A manifest can name **trusted files**: paths taken from the **default branch** of the
+repository the task clones, never from the ref under review, and copied under the task's
+home directory (`/home/sandbox`). The pod makes one more depth-1 fetch, of the default
+branch, into the same repository and copies the named files out of git's object store, so
+the checkout stays the commit under review. This is how a review gets its skills: the
+pull request can change `.agents/skills/pr-review` in its own tree, but the copy at
+`~/.claude/skills/pr-review` is the one the repository has accepted. Only regular files
+are copied (a symlink or submodule is refused), at most 512 files and 8 MiB in all, checked
+before any is read, within two minutes, and a task whose
+trusted files cannot be installed stops with `errors.trusted_files` rather than run
+without them.
 
 ## Writes: proposed in the sandbox, applied outside it
 
@@ -546,19 +637,6 @@ token for the dispatcher; the task pod holds no credential at all.
   task in flight; the caller has to retry.
 - **Output is trusted as-is.** Nothing validates or gates what a task returns before a
   caller acts on it.
-- **A task can overwrite the response fields the endpoints own.** `tasks._last_json_object()`
-  returns the last `{`-prefixed line the task printed that parses as JSON (within
-  `MAX_RESULT_BYTES`), and both payloads spread it *last* — `{"task_id": task_id,
-  **result}` in `http_api.do_POST`, `{"state": "done", "task_id": task_id,
-  **task["result"]}` in `tasks.status`. A task printing
-  `{"task_id": "…", "state": "running"}` therefore replaces what the dispatcher minted:
-  a caller can be told the wrong id, or that a finished task is still running.
-  **This needs a schema decision, not a one-line reorder.** Spreading the result first
-  protects `task_id`/`state` but then silently drops a task's own fields of those
-  names — no merge order preserves both meanings. The two real options are a nested
-  envelope (`{"task_id":…, "state":…, "result": result}`, a breaking change for every
-  caller) or server-fields-last plus an audit of what callers read today. Deferred for
-  that reason; both call sites carry a `KNOWN GAP` comment pointing here.
 - **A slot can leak for the life of the pod.** `run_and_record()` releases the slot
   `start_task()` reserved only by reaching `_finish()`, and nothing holds that if the
   runner raises. `_run_to_completion()` catches `(ApiError, OSError)`, but
@@ -582,7 +660,7 @@ token for the dispatcher; the task pod holds no credential at all.
 - **Callers are authenticated, but unbounded.** Every call carries a verified OIDC token
   (see *Enforcement*).
   Quotas are a separate gap that authentication does not close: a caller looping `/run`
-  holds slots for up to the task deadline (`TASK_DEADLINE_S`, 900 s) and keeps every other consumer on
+  holds slots for up to the task deadline (the manifest's, at most 2100 s) and keeps every other consumer on
   `429` — a refusal rather than a hang, but still a denial of service. There is no
   per-caller rate or budget limit; the Grant bounds *what* a call may do, never how many.
 - **A pull request head is untrusted content, and it reaches the prompt.** The
