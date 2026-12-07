@@ -14,13 +14,18 @@ from validate_quota import Resources, analyze, main, parse_bytes, parse_cpu, pod
 MODULE = Path(__file__).resolve().parents[2]
 
 
-@pytest.fixture
-def documents():
+@pytest.fixture(scope="session")
+def baseline_documents():
     # Unit fixtures follow the checked-in resources, without requiring kubectl/network.
     # The CLI/deploy path consumes one final Kustomize render, never these source files.
     base = MODULE / "kubernetes/base"
     resources = yaml.safe_load((base / "kustomization.yaml").read_text())["resources"]
     return [doc for name in resources for doc in yaml.safe_load_all((base / name).read_text()) if doc]
+
+
+@pytest.fixture
+def documents(baseline_documents):
+    return copy.deepcopy(baseline_documents)
 
 
 def resource(documents, kind, name):
@@ -175,16 +180,74 @@ def run_cli(documents, capsys, *args):
     return code, capsys.readouterr()
 
 
-def test_diagnostics_do_not_silently_become_required(documents, capsys):
+def test_diagnostics_do_not_silently_become_required(documents, capsys, tmp_path):
     code, out = run_cli(documents, capsys)
     assert code == 0
     assert "WARN all-rollouts" in out.out
     assert "limits.cpu" in out.out
     assert "deficit=2400m" in out.out
     assert "PASS steady" in out.out
-    code, out = run_cli(documents, capsys, "--require-scenario", "all-rollouts")
+    previous = tmp_path / "previous.yaml"
+    previous.write_text(yaml.safe_dump_all(documents))
+    code, out = run_cli(documents, capsys, "--require-scenario", "all-rollouts", "--previous-manifest", str(previous))
     assert code == 1
     assert "FAIL all-rollouts" in out.out
+
+
+@pytest.mark.parametrize("scenario", ["dispatcher-termination", "all-rollouts", "rollout-task-capacity"])
+def test_generation_gate_requires_an_explicit_previous_render(documents, capsys, scenario):
+    code, out = run_cli(documents, capsys, "--require-scenario", scenario)
+    assert code == 2
+    assert "--previous-manifest is required" in out.err
+    assert "PASS" not in out.out
+
+
+def test_reduced_cap_cannot_replace_the_old_generation_budget(documents, capsys, tmp_path):
+    previous = copy.deepcopy(documents)
+    baseline = tmp_path / "previous.yaml"
+    baseline.write_text(yaml.safe_dump_all(previous))
+    container = resource(documents, "Deployment", "sandbox-dispatcher")["spec"]["template"]["spec"]["containers"][0]
+    next(e for e in container["env"] if e["name"] == "MAX_CONCURRENT_TASKS")["value"] = "2"
+    assert analyze(documents).scenarios["rollout-task-capacity"].cpu_limits == 20200  # same-spec estimate only
+    before = copy.deepcopy(previous)
+    overlap = analyze(documents, previous_documents=previous).scenarios["rollout-task-capacity"]
+    assert overlap.pods == 25
+    assert overlap.cpu_limits == 36200
+    assert previous == before
+    code, out = run_cli(
+        documents, capsys, "--require-scenario", "rollout-task-capacity", "--previous-manifest", str(baseline)
+    )
+    assert code == 1
+    assert "FAIL rollout-task-capacity" in out.out
+    assert "declared-previous-and-new" in out.out
+
+
+def test_previous_resources_and_replicas_are_independent_of_new_specs(documents):
+    previous = copy.deepcopy(documents)
+    deployment = resource(previous, "Deployment", "sandbox-dispatcher")["spec"]
+    deployment["replicas"] = 3
+    deployment["strategy"] = {"type": "Recreate"}  # new RollingUpdate governs the transition
+    deployment["template"]["spec"]["containers"][0]["resources"]["limits"]["cpu"] = "1"
+    template = resource(previous, "SandboxTemplate", "sandbox-task")["spec"]["podTemplate"]["spec"]
+    template["containers"][0]["resources"]["limits"]["cpu"] = "4"
+    resource(previous, "SandboxWarmPool", "sandbox-task")["spec"]["replicas"] = 1
+    overlap = analyze(documents, previous_documents=previous).scenarios["rollout-task-capacity"]
+    assert overlap.pods == 41  # new 18 + old 3 dispatchers + 18 tasks + 1 warm + refresh
+    assert overlap.cpu_limits == 106200  # 27 + 3 + 72 + 4 + .2 cores
+    resource(documents, "Deployment", "sandbox-dispatcher")["spec"]["strategy"] = {"type": "Recreate"}
+    recreated = analyze(documents, previous_documents=previous)
+    assert recreated.scenarios["rollout-task-capacity"].cpu_limits == 31200  # warm reservation remains conservative
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"), [("[]", "expected rendered Kubernetes objects"), ("", "missing ResourceQuota")]
+)
+def test_invalid_previous_render_fails_closed(documents, capsys, tmp_path, text, reason):
+    previous = tmp_path / "previous.yaml"
+    previous.write_text(text)
+    code, out = run_cli(documents, capsys, "--previous-manifest", str(previous))
+    assert code == 2
+    assert reason in out.err
 
 
 def test_all_deficits_are_reported_without_mutating_input(documents, capsys):

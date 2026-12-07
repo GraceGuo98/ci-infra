@@ -259,7 +259,7 @@ def test_drain_refuses_without_reading_declared_body(http_server):
         response.begin()
         assert response.status == 503
         assert response.getheader("Connection") == "close"
-        response.read()
+        assert json.loads(response.read())["code"] == "dispatcher_draining"
 
 
 def test_unexpected_upload_failure_abandons_slot(http_server, monkeypatch):
@@ -459,6 +459,14 @@ def server(*args):
     (root / "port.tmp").replace(root / "port")
     return httpd
 http_api.HTTPServerV6 = server
+if os.environ.get("OBSERVE_DRAIN"):
+    original_count = tasks.slots_in_use
+    def count():
+        value = original_count()
+        if tasks.is_draining() and value:
+            (root / "drain.observed").touch()
+        return value
+    tasks.slots_in_use = count
 if os.environ.get("HOLD_RESPONSE"):
     original_respond = http_api.Handler._respond
     def respond(self, *args):
@@ -711,17 +719,21 @@ def test_standby_watchdog_can_close_without_arming():
     assert not watchdog._thread.is_alive()
 
 
-def test_watchdog_uses_existing_absolute_deadline(monkeypatch):
+@pytest.mark.parametrize(("now", "expected"), [(0.5, 1.5), (3, 0)])
+def test_watchdog_uses_existing_absolute_deadline(monkeypatch, now, expected):
     watchdog = object.__new__(entrypoint._Watchdog)
     watchdog.deadline = 2
     watchdog.remaining = 7
     watchdog._armed = threading.Event()
     watchdog._armed.set()
-    watchdog._finished = SimpleNamespace(wait=lambda timeout: False)
+    waited = []
+    watchdog._finished = SimpleNamespace(wait=lambda timeout: (waited.append(timeout), False)[1])
     observed = []
     monkeypatch.setattr(entrypoint, "_force_exit", observed.append)
+    monkeypatch.setattr(entrypoint, "time", SimpleNamespace(monotonic=lambda: now))
     watchdog._watch()
     assert observed == [7]
+    assert waited == [expected]
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -798,3 +810,53 @@ def test_successful_result_survives_claim_cleanup_failure(monkeypatch, error, br
     assert tasks.slots_in_use() == 1
     tasks.release(tid)
     assert tasks.slots_in_use() == 0
+
+
+@pytest.mark.parametrize("finish_task", [True, False])
+def test_real_sigterm_with_closed_stdout_still_drains_or_times_out(tmp_path, finish_task):
+    reader_fd, writer_fd = os.pipe()
+    env = {
+        **os.environ,
+        "PORT": "0",
+        "DRAIN_TIMEOUT_SECONDS": "1.5",
+        "DRAIN_SETTLE_SECONDS": ".1",
+        "OBSERVE_DRAIN": "1",
+    }
+    for name in ("HOLD_ACK", "HOLD_RESPONSE", "BLOCK_TASK_LOCK", "BLOCK_CLOSE"):
+        env.pop(name, None)
+    with (
+        os.fdopen(reader_fd, "rb") as reader,
+        os.fdopen(writer_fd, "wb") as writer,
+        (tmp_path / "stderr").open("w+") as log,
+    ):
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", BOOTSTRAP, str(MODULE / "dispatcher"), str(tmp_path)],
+            env=env,
+            stdout=writer,
+            stderr=log,
+        )
+        writer.close()
+        try:
+            wait_until(lambda: (tmp_path / "port").exists(), proc)
+            port = int((tmp_path / "port").read_text())
+            assert request(port, "/run", b'{"wait":false}')[0] == 202
+            wait_until(lambda: (tmp_path / "rpc.entered").exists(), proc)
+            reader.close()  # real EPIPE on the next stdout write; stderr stays readable
+            started = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            # Written only after the coordinator has passed its diagnostic and counted
+            # the real active slot. The unfixed implementation exits before this event.
+            wait_until(lambda: (tmp_path / "drain.observed").exists(), proc)
+            assert proc.poll() is None
+            if finish_task:
+                (tmp_path / "rpc.release").touch()
+            assert proc.wait(timeout=4) == (0 if finish_task else 1)
+            if finish_task:
+                assert (tmp_path / "claim.deleted").exists()
+            else:
+                assert time.monotonic() - started >= 1.4
+                assert "drain deadline exceeded" in (tmp_path / "stderr").read_text()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)

@@ -32,6 +32,7 @@ import os
 import signal
 import threading
 import time
+from contextlib import suppress
 
 import http_api
 import kube
@@ -65,6 +66,15 @@ def _force_exit(remaining: int | None) -> None:
     except OSError:
         pass
     os._exit(1)
+
+
+def _diagnostic(message: str) -> None:
+    """A closed logging pipe must not abandon admitted daemon work during drain.
+
+    Blocking output remains bounded by the independent watchdog once drain begins.
+    """
+    with suppress(OSError):
+        print(message, flush=True)
 
 
 class _Watchdog:
@@ -115,7 +125,7 @@ def _serve(server, requested, timeout: float, settle: float) -> None:
             if watchdog.deadline is not None and time.monotonic() >= watchdog.deadline:
                 _force_exit(watchdog.remaining)
             if completed:
-                print("[sandbox-dispatcher] drain complete", flush=True)
+                _diagnostic("[sandbox-dispatcher] drain complete")
         finally:
             watchdog.close()
 
@@ -132,7 +142,7 @@ def _coordinate(server, requested, timeout: float, settle: float, watchdog: _Wat
     deadline = started + timeout
     watchdog.arm(deadline)
     tasks.begin_draining()
-    print(f"[sandbox-dispatcher] draining; deadline in {timeout:g}s", flush=True)
+    _diagnostic(f"[sandbox-dispatcher] draining; deadline in {timeout:g}s")
     while True:
         watchdog.remaining = tasks.slots_in_use()
         now = time.monotonic()

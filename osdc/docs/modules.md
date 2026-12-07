@@ -38,6 +38,20 @@ UPSTREAM_ROOT="${OSDC_UPSTREAM:-$REPO_ROOT}"
 
 **Module resolution (consumer override).** Before running the three phases, `deploy-module` resolves the module directory as: if `$OSDC_ROOT/modules/<name>/` exists, use it; otherwise fall back to `$OSDC_UPSTREAM/modules/<name>/`. This is how a downstream consumer repo replaces a shared upstream module with a local variant — drop a module of the same name under your own `modules/` and it wins.
 
+**Offline preflight.** `just preflight-modules <cluster>` exports the consumer's
+`OSDC_ROOT`, `OSDC_UPSTREAM` and `CLUSTERS_YAML`, validates selected module budgets,
+and writes the discovered module list to stdout (diagnostics go to stderr). Full deploy
+captures and reuses that checked list. A discovery failure is an error, not an empty list.
+For `agent-sandbox`, a selected module may provide executable `preflight.sh` for its own
+offline checks; it receives the quota command arguments and must return nonzero on failure.
+Without a hook, a module declaring `scripts/python/validate_quota.py` is checked against
+its top-level `kubernetes/kustomization.yaml` apply graph, or `kubernetes/base/` when
+there is no top-level graph. Custom deploy scripts must validate any additional apply inputs.
+A consumer override without either contract retains the existing module layout contract,
+including script-only modules: preflight reports that its budget was **not validated**
+and never substitutes upstream manifests. It does not certify that custom module's quota.
+The standard upstream agent-sandbox validator remains mandatory; missing inputs fail.
+
 **Audit logging.** `deploy-module` wraps each invocation with `scripts/deploy-log.sh` calls (`deploy_log_start` / `deploy_log_finish`) at both `cmd` and `module` scope. Successes and failures are recorded and surfaced by `just deploy-history` and `just deploy-status`.
 
 **`force` argument.** `deploy-module` accepts an optional third positional `force` argument; setting it to any non-empty value (e.g. `just deploy-module my-cluster monitoring force`) exports `HELM_FORCE_UPGRADE=1` for the duration of the run, which the shared `helm-upgrade.sh` helper honours to force a Helm upgrade even when no diff is detected.

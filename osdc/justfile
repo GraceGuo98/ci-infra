@@ -203,6 +203,8 @@ deploy cluster:
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
     CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
+    # Capture the validated list once; discovery failures must stop before mutations.
+    MODULES=$(just preflight-modules "$CLUSTER")
     SECONDS=0
 
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -210,7 +212,7 @@ deploy cluster:
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
     echo "Modules:"
-    uv run {{CFG}} "$CLUSTER" modules | sed 's/^/  - /'
+    printf '%s\n' "$MODULES" | sed '/^$/d; s/^/  - /'
     echo ""
     CONFIRM="${OSDC_CONFIRM:-ask}"
     if [ "$CONFIRM" = "yes" ]; then
@@ -224,9 +226,6 @@ deploy cluster:
         [[ $REPLY =~ ^[Yy]$ ]] || { echo "Cancelled."; exit 1; }
     fi
 
-    # Reject invalid selected module budgets before base/Tofu/audit mutations.
-    just preflight-modules "$CLUSTER"
-
     # Deploy audit logging (after confirmation to avoid orphaned "started" entries)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
     DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy")
@@ -234,7 +233,7 @@ deploy cluster:
 
     just deploy-base "$CLUSTER"
 
-    for module in $(uv run {{CFG}} "$CLUSTER" modules); do
+    for module in $MODULES; do
         just deploy-module "$CLUSTER" "$module"
     done
 
@@ -1980,20 +1979,34 @@ validate-agent-sandbox-quota *args:
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{UPSTREAM}}/scripts/mise-activate.sh"
+    export OSDC_ROOT="{{ROOT}}" OSDC_UPSTREAM="{{UPSTREAM}}" CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     MODULE_DIR="{{ROOT}}/modules/agent-sandbox"
     [[ -d "$MODULE_DIR" ]] || MODULE_DIR="{{UPSTREAM}}/modules/agent-sandbox"
-    kubectl kustomize "$MODULE_DIR/kubernetes/base/" | uv run "$MODULE_DIR/scripts/python/validate_quota.py" - {{args}}
+    if [[ -x "$MODULE_DIR/preflight.sh" ]]; then
+        "$MODULE_DIR/preflight.sh" {{args}}
+    elif [[ ! -f "$MODULE_DIR/scripts/python/validate_quota.py" && "$MODULE_DIR" != "{{UPSTREAM}}/modules/agent-sandbox" ]]; then
+        echo "NOTICE: consumer agent-sandbox has no declared quota preflight; its budget was NOT validated." >&2
+    else
+        # Match deploy-module's generic apply graph when a consumer supplies one.
+        KUSTOMIZE_DIR="$MODULE_DIR/kubernetes"
+        [[ -f "$KUSTOMIZE_DIR/kustomization.yaml" ]] || KUSTOMIZE_DIR="$KUSTOMIZE_DIR/base"
+        kubectl kustomize "$KUSTOMIZE_DIR" | uv run "$MODULE_DIR/scripts/python/validate_quota.py" - {{args}}
+    fi
 
 # Shared by manual full deploy and reusable staging workflows. No AWS/kubeconfig use.
 preflight-modules cluster:
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{UPSTREAM}}/scripts/mise-activate.sh"
-    for module in $(uv run {{CFG}} "{{cluster}}" modules); do
+    export OSDC_ROOT="{{ROOT}}" OSDC_UPSTREAM="{{UPSTREAM}}" CLUSTERS_YAML="{{CLUSTERS_YAML}}"
+    MODULES=$(uv run {{CFG}} "{{cluster}}" modules)
+    for module in $MODULES; do
         if [[ "$module" == "agent-sandbox" ]]; then
-            just validate-agent-sandbox-quota
+            just validate-agent-sandbox-quota >&2
         fi
     done
+    # stdout is the validated module list; callers may reuse it without re-querying.
+    printf '%s\n' "$MODULES"
 
 # Run all tests across the project
 test:

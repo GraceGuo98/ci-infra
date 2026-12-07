@@ -411,9 +411,11 @@ granted but not routed fetches anonymously and 404s, routed but not allowlisted 
 
 `action/` is a composite action that mints the job's OIDC token, calls `/run` under a
 manifest, and exposes `task-id`, `report`, `result-file` (the envelope as JSON) and, on a
-waited run, `outputs-dir`, `conclusion`, `execution_file` and `structured_output`. It retries only a
-`429` (jittered backoff under `max-wait` seconds), never a failure after the task was
-admitted. Pin it by commit sha; it runs with the calling job's identity.
+waited run, `outputs-dir`, `conclusion`, `execution_file` and `structured_output`. It retries
+`429` and complete `503` responses marked `dispatcher_draining`, both refusals before admission,
+with jittered backoff under one `max-wait` budget. That budget excludes admitted task execution.
+Generic 503, truncated responses and connection failures are not retried.
+Pin it by commit sha; it runs with the calling job's identity.
 
 ```yaml
 permissions:
@@ -722,8 +724,13 @@ separate quiesce/dependency plan; `do-not-disrupt` alone is not a deployment bar
 
 Draining tasks still consume namespace quota while a new Ready replica can admit more
 work. The static quota check's default gate includes steady load and one routine JWKS refresh; use
-`just validate-agent-sandbox-quota --require-scenario rollout-task-capacity` to enforce
-its conservative rollout scenario too. This change adds no global concurrency bound
+`just validate-agent-sandbox-quota --previous-manifest /path/to/previous-final-render.yaml --require-scenario rollout-task-capacity`
+to check one declared previous generation against the new final render. Without a previous render,
+generation scenarios are explicitly same-spec diagnostics and cannot be selected as strict gates.
+The baseline must describe the actual previous deployment, including its cap, replicas, task sizes
+and warm pools; a guessed baseline is not migration evidence. The overlap reserves both warm
+pool generations conservatively, and the larger declared refresh footprint. It still excludes
+repeated rollovers, older surviving generations and unbounded GC backlog. This change adds no global concurrency bound
 and does not enlarge ResourceQuota: a rollout can still encounter quota refusals.
 
 ## Limitations (prototype — read before trusting it)

@@ -175,7 +175,7 @@ In most cases, reading the relevant source or docs in the knowledge base first w
 | `current_runner_load_distribution.md` | 30-day job counts and peak concurrency analysis by runner type |
 | `loki_query.md` | CLI guide for querying Grafana Cloud Loki logs (credentials, LogQL patterns) |
 | `mimir_query.md` | CLI guide for querying Grafana Cloud Mimir metrics (credentials, PromQL patterns) |
-| `modules.md` | Module contract and deployment order (Terraform -> Kubernetes -> deploy.sh) |
+| `modules.md` | Module contract, offline preflight and deployment order (Tofu -> Kubernetes -> deploy.sh) |
 | `node-utilization-optimization.md` | Runner-to-node packing efficiency analysis and instance type recommendations |
 | `node-warmup-and-scheduling-gates.md` | Node startup flow — startup taints, gating DaemonSets (hooks, registry mirrors, perf tuning), init container gates, taint summary |
 | `observability.md` | Three-Alloy observability architecture (metrics Deployment + logs DaemonSet + events Deployment -> Grafana Cloud) |

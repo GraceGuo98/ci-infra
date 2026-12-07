@@ -314,6 +314,10 @@ class Handler(BaseHTTPRequestHandler):
             payload["code"] = error_code
         self._send(code, payload)
 
+    def _refuse_draining(self) -> None:
+        """Stable retry contract: this request has not been admitted."""
+        self._refuse(503, "dispatcher is draining", discard=False, error_code="dispatcher_draining")
+
     def _respond(self, envelope: dict, files) -> None:
         """The finished task's response, multipart when the caller asked for it. A client
         that has gone away is the end of the exchange, handled here, so no traceback is
@@ -392,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
         if tasks.is_draining():
             # Do not wait for a caller's unread body during shutdown. The connection
             # must close so those bytes can never become another HTTP request.
-            self._refuse(503, "dispatcher is draining", discard=False, error_code="dispatcher_draining")
+            self._refuse_draining()
             return
         try:
             spec = self._read_spec()
@@ -445,9 +449,9 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             task_id = tasks.start_task(grant.owner, response_pending=True)
-        except tasks.DrainingError as exc:
+        except tasks.DrainingError:
             # The atomic admission check also covers a drain starting after parsing.
-            self._refuse(503, str(exc), discard=False, error_code="dispatcher_draining")
+            self._refuse_draining()
             return
         except tasks.TaskIdUnavailable as exc:
             self._refuse(503, str(exc), discard=False)

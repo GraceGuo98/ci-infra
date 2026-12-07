@@ -51,6 +51,7 @@ SCENARIOS = {
     "unreclaimed-sandbox": False,
 }
 OPTIONAL_SCENARIOS = tuple(name for name, required in SCENARIOS.items() if not required)
+GENERATION_SCENARIOS = frozenset({"dispatcher-termination", "all-rollouts", "rollout-task-capacity"})
 
 
 def _quantity(value: str | int, units: dict[str, int]) -> int:
@@ -158,9 +159,19 @@ class Report:
     warm_pods: int
     quotas: dict[str, Resources]
     scenarios: dict[str, Resources]
+    generations: dict[str, Resources]
+    task_capacity: Resources
+    warm: Resources
+    refresh: Resources
 
 
-def analyze(documents: list[dict], namespace: str = "ai-sandbox", extra_sandboxes: int = 1) -> Report:
+def analyze(
+    documents: list[dict],
+    namespace: str = "ai-sandbox",
+    extra_sandboxes: int = 1,
+    *,
+    previous_documents: list[dict] | None = None,
+) -> Report:
     """Extract this module's rendered resources and derive independent budget scenarios.
 
     Workload names identify the runtime contract (kube.WARM_POOL and deploy.sh's
@@ -295,12 +306,22 @@ def analyze(documents: list[dict], namespace: str = "ai-sandbox", extra_sandboxe
     warm = sum((p * n for p, n in pools.values()), Resources())
     steady = standing + warm + task * slots
     dispatcher_extra = dispatcher_pod * surge
-    old_dispatchers = replicas if dispatcher.get("strategy", {}).get("type") != "Recreate" else 0
+    generations = {name: p * n for name, (p, n, _) in deployments.items()}
+    previous = analyze(previous_documents, namespace) if previous_documents is not None else None
+    old_generations = previous.generations if previous else generations
+    rolling = dispatcher.get("strategy", {}).get("type") != "Recreate"
+    old_dispatcher = old_generations["sandbox-dispatcher"] if rolling else Resources()
+    old_tasks = (previous.task_capacity if previous else task * slots) if rolling else Resources()
+    # Conservatively reserve both declared warm generations when a baseline is supplied.
+    old_warm = previous.warm if previous else Resources()
+    refresh = Resources(
+        *(max(a, b) for a, b in zip(astuple(cron), astuple(previous.refresh if previous else cron), strict=True))
+    )
     all_terminating = sum(
         (
-            p * n
-            for name, (p, n, _) in deployments.items()
-            if required("Deployment", name).get("strategy", {}).get("type") != "Recreate"
+            generation
+            for name, generation in old_generations.items()
+            if name not in deployments or required("Deployment", name).get("strategy", {}).get("type") != "Recreate"
         ),
         Resources(),
     )
@@ -314,13 +335,17 @@ def analyze(documents: list[dict], namespace: str = "ai-sandbox", extra_sandboxe
             # These two isolate infrastructure headroom at steady task concurrency.
             "dispatcher-refresh": steady + dispatcher_extra + cron,
             "refresh-overlap": steady + dispatcher_extra + cron * 2,
-            "dispatcher-termination": steady + dispatcher_pod * old_dispatchers + cron,
-            "all-rollouts": steady + all_terminating + cron * 2,
+            "dispatcher-termination": steady + old_dispatcher + old_warm + refresh,
+            "all-rollouts": steady + all_terminating + old_warm + refresh * 2,
             # One complete old generation may still own tasks while the new generation
             # accepts its full cap. maxSurge does not bound terminating Pods.
-            "rollout-task-capacity": steady + dispatcher_pod * old_dispatchers + task * (cap * old_dispatchers) + cron,
+            "rollout-task-capacity": steady + old_dispatcher + old_tasks + old_warm + refresh,
             "unreclaimed-sandbox": steady + task * extra_sandboxes,
         },
+        generations,
+        task * slots,
+        warm,
+        cron,
     )
 
 
@@ -340,6 +365,9 @@ def main(argv=None, *, stdin: TextIO | None = None) -> int:
     parser.add_argument("manifest", nargs="?", default="-", help="rendered YAML file, or - for stdin")
     parser.add_argument("--namespace", default="ai-sandbox")
     parser.add_argument(
+        "--previous-manifest", help="previous deployed final render; required to enforce generation scenarios"
+    )
+    parser.add_argument(
         "--require-scenario",
         choices=OPTIONAL_SCENARIOS,
         action="append",
@@ -354,9 +382,20 @@ def main(argv=None, *, stdin: TextIO | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        if GENERATION_SCENARIOS.intersection(args.require_scenario) and not args.previous_manifest:
+            raise ValueError(
+                "--previous-manifest is required for a generation gate; new input alone is same-spec diagnostic"
+            )
         text = (stdin or sys.stdin).read() if args.manifest == "-" else Path(args.manifest).read_text()
         report = analyze(
-            [doc for doc in yaml.safe_load_all(text) if doc is not None], args.namespace, args.extra_sandboxes
+            [doc for doc in yaml.safe_load_all(text) if doc is not None],
+            args.namespace,
+            args.extra_sandboxes,
+            previous_documents=(
+                [doc for doc in yaml.safe_load_all(Path(args.previous_manifest).read_text()) if doc is not None]
+                if args.previous_manifest
+                else None
+            ),
         )
         if report.scenarios.keys() != SCENARIOS.keys():
             raise ValueError("quota scenario registry and computed scenarios differ")
@@ -364,6 +403,7 @@ def main(argv=None, *, stdin: TextIO | None = None) -> int:
         print(f"ERROR invalid quota input: {error}", file=sys.stderr)
         return 2
     print(f"namespace={args.namespace} steady-task-slots={report.slots} warm-pods={report.warm_pods}")
+    print(f"generation-budget={'declared-previous-and-new' if args.previous_manifest else 'same-spec-diagnostic-only'}")
     failed = False
     for scenario, demand in report.scenarios.items():
         required = SCENARIOS[scenario] or scenario in args.require_scenario
@@ -384,7 +424,8 @@ def main(argv=None, *, stdin: TextIO | None = None) -> int:
     print(
         "Static declared budget only: excludes live usage, unbounded terminating/GC backlog, admission mutation, "
         "and node capacity. Infrastructure-only surge scenarios hold task concurrency at steady; "
-        "see rollout-task-capacity for one complete old/new dispatcher generation overlap."
+        "Generation gates require the previous final render; without it they assume identical old/new specs. "
+        "rollout-task-capacity includes old tasks; all-rollouts isolates infrastructure overlap."
     )
     return int(failed)
 

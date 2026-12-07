@@ -13,9 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("entry", ["deploy", "deploy-module", "preflight-modules"])
-@pytest.mark.parametrize("override", [False, True])
-def test_invalid_budget_blocks_real_deploy_entry_before_mutation(tmp_path, entry, override):
+@pytest.fixture
+def deployment(tmp_path):
     just = shutil.which("just")
     assert just is not None, "just is part of the repository toolchain"
     consumer = tmp_path / "consumer"
@@ -23,18 +22,11 @@ def test_invalid_budget_blocks_real_deploy_entry_before_mutation(tmp_path, entry
     base = ROOT / "modules/agent-sandbox/kubernetes/base"
     names = yaml.safe_load((base / "kustomization.yaml").read_text())["resources"]
     docs = [doc for name in names for doc in yaml.safe_load_all((base / name).read_text()) if doc]
-    dispatcher = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "sandbox-dispatcher")
-    dispatcher["spec"]["replicas"] = 3  # declared budget cannot hold 18 task slots
-    manifest = tmp_path / "invalid.yaml"
-    manifest.write_text(yaml.safe_dump_all(docs))
-    if override:
-        validator = consumer / "modules/agent-sandbox/scripts/python/validate_quota.py"
-        validator.parent.mkdir(parents=True)
-        shutil.copy2(ROOT / "modules/agent-sandbox/scripts/python/validate_quota.py", validator)
     tools = tmp_path / "bin"
     tools.mkdir()
-    mutations = tmp_path / "mutations"
-    renders = tmp_path / "renders"
+    mutations, renders, queries = (tmp_path / name for name in ("mutations", "renders", "queries"))
+    manifest = tmp_path / "rendered.yaml"
+    module = consumer / "modules/agent-sandbox"
 
     def stub(name, code):
         path = tools / name
@@ -45,25 +37,15 @@ def test_invalid_budget_blocks_real_deploy_entry_before_mutation(tmp_path, entry
     stub(
         "uv",
         common
-        + """
+        + f"""
 args=sys.argv[1:]
-if len(args)>3 and args[1].endswith('cluster-config.py'):
-    key=args[3]
-    if key=='modules': print('agent-sandbox')
-    elif key=='has-module': pass
-    elif key=='region': print('us-east-1')
-    else: print('test-cluster')
-else:
-    os.execv(sys.executable,[sys.executable,*args[1:]])
+if len(args)>3 and args[1].endswith('cluster-config.py') and args[3]=='modules':
+    with Path({str(queries)!r}).open('a') as out: out.write('modules\\n')
+    if os.environ.get('DISCOVERY_FAIL'): sys.exit(42)
+os.execv(sys.executable,[sys.executable,*args[1:]])
 """,
     )
-    stub(
-        "mise",
-        common
-        + """
-if sys.argv[1]=='exec': os.execvp(sys.argv[3],sys.argv[3:])
-""",
-    )
+    stub("mise", common + "if sys.argv[1]=='exec': os.execvp(sys.argv[3],sys.argv[3:])\n")
     options = [
         just,
         "--no-dotenv",
@@ -99,23 +81,128 @@ else:
     )
     for name in ("aws", "tofu", "helm", "docker"):
         stub(name, common + f"marker.write_text({name!r});sys.exit(97)\n")
-    args = [entry, "test-cluster"]
-    if entry == "deploy-module":
-        args.append("agent-sandbox")
-    # Even without an override, deploy-module resolves the upstream module.
-    done = subprocess.run(
-        options + args,
-        cwd=ROOT,
-        env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "OSDC_CONFIRM": "yes"},
-        capture_output=True,
-        text=True,
-        timeout=20,
+
+    def declare_validator():
+        validator = module / "scripts/python/validate_quota.py"
+        validator.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "modules/agent-sandbox/scripts/python/validate_quota.py", validator)
+
+    def run(entry="preflight-modules", modules=("agent-sandbox",), cluster="test-cluster", **env):
+        manifest.write_text(yaml.safe_dump_all(docs))
+        (consumer / "clusters.yaml").write_text(
+            yaml.safe_dump(
+                {"clusters": {cluster: {"cluster_name": cluster, "region": "us-east-1", "modules": list(modules)}}}
+            )
+        )
+        args = [entry, cluster] + (["agent-sandbox"] if entry == "deploy-module" else [])
+        return subprocess.run(
+            options + args,
+            cwd=ROOT,
+            env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "OSDC_CONFIRM": "yes", **env},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    return {
+        "run": run,
+        "docs": docs,
+        "consumer": consumer,
+        "module": module,
+        "mutations": mutations,
+        "renders": renders,
+        "queries": queries,
+        "declare_validator": declare_validator,
+    }
+
+
+@pytest.mark.parametrize("entry", ["deploy", "deploy-module", "preflight-modules"])
+@pytest.mark.parametrize("override", [False, True])
+def test_invalid_budget_blocks_real_deploy_entry_before_mutation(deployment, entry, override):
+    h = deployment
+    dispatcher = next(
+        d for d in h["docs"] if d["kind"] == "Deployment" and d["metadata"]["name"] == "sandbox-dispatcher"
     )
+    dispatcher["spec"]["replicas"] = 3
+    if override:
+        h["declare_validator"]()
+    done = h["run"](entry)
     assert done.returncode != 0
-    assert "FAIL steady" in done.stdout, done.stdout + done.stderr
-    assert not mutations.exists(), mutations.read_text() if mutations.exists() else ""
-    module_root = consumer if override else ROOT
-    assert Path(renders.read_text()) == module_root / "modules/agent-sandbox/kubernetes/base"
+    assert "FAIL steady" in done.stdout + done.stderr
+    assert not h["mutations"].exists()
+    module_root = h["consumer"] if override else ROOT
+    assert Path(h["renders"].read_text()) == module_root / "modules/agent-sandbox/kubernetes/base"
+
+
+@pytest.mark.parametrize("entry", ["deploy", "preflight-modules"])
+def test_module_discovery_failure_is_not_an_empty_success(deployment, entry):
+    done = deployment["run"](entry, DISCOVERY_FAIL="1")
+    assert done.returncode != 0
+    assert "42" in done.stderr
+    assert not deployment["mutations"].exists()
+    assert not deployment["renders"].exists()
+
+
+@pytest.mark.parametrize("cluster", ["consumer-only", "meta-staging-aws-ue1"])
+@pytest.mark.parametrize("modules", [(), ("agent-sandbox",)])
+def test_actual_consumer_config_selects_modules_even_for_same_named_cluster(deployment, cluster, modules):
+    done = deployment["run"](modules=modules, cluster=cluster)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == list(modules)
+    assert deployment["renders"].exists() == bool(modules)
+    assert not deployment["mutations"].exists()
+
+
+def test_full_deploy_discovers_validated_list_once_before_confirmation(deployment):
+    done = deployment["run"]("deploy", OSDC_CONFIRM="no")
+    assert done.returncode != 0
+    assert "Cancelled" in done.stdout
+    assert deployment["queries"].read_text().splitlines() == ["modules"]
+    assert not deployment["mutations"].exists()
+
+
+def test_script_only_override_keeps_contract_without_claiming_quota_validation(deployment):
+    h = deployment
+    h["module"].mkdir(parents=True)
+    (h["module"] / "deploy.sh").write_text("#!/bin/sh\nexit 0\n")
+    (h["module"] / "deploy.sh").chmod(0o755)
+    done = h["run"]("deploy-module")
+    assert done.returncode == 97  # reached our kubeconfig barrier, not a real cluster
+    assert h["mutations"].read_text() == "kubeconfig test-cluster"
+    assert "budget was NOT validated" in done.stderr
+    assert not h["renders"].exists()  # never substitute upstream manifests
+
+
+@pytest.mark.parametrize("code", [0, 42])
+def test_consumer_preflight_hook_runs_with_actual_config_and_propagates_failure(deployment, code):
+    h = deployment
+    h["module"].mkdir(parents=True)
+    hook = h["module"] / "preflight.sh"
+    marker = h["consumer"] / "hook-config"
+    hook.write_text(f'#!/bin/sh\nprintf "%s" "$CLUSTERS_YAML" > "{marker}"\nexit {code}\n')
+    hook.chmod(0o755)
+    done = h["run"]()
+    assert (done.returncode == 0) is (code == 0)
+    assert marker.read_text() == str(h["consumer"] / "clusters.yaml")
+    assert not h["renders"].exists()
+    assert not h["mutations"].exists()
+
+
+def test_consumer_top_level_apply_graph_is_the_one_validated(deployment):
+    h = deployment
+    h["declare_validator"]()
+    overlay = h["module"] / "kubernetes"
+    overlay.mkdir()
+    (overlay / "kustomization.yaml").write_text("resources: []\n")
+    dispatcher = next(
+        d for d in h["docs"] if d["kind"] == "Deployment" and d["metadata"]["name"] == "sandbox-dispatcher"
+    )
+    dispatcher["spec"]["replicas"] = 3
+    done = h["run"]("deploy-module")
+    assert done.returncode != 0
+    assert "FAIL steady" in done.stdout + done.stderr
+    assert Path(h["renders"].read_text()) == overlay
+    assert not h["mutations"].exists()
 
 
 def test_reusable_deploy_workflow_has_unconditional_offline_gate():

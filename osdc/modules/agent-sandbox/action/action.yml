@@ -57,7 +57,7 @@ inputs:
     required: false
     default: "http://sandbox-agent.ai-sandbox.svc.cluster.local:8080"
   max-wait:
-    description: Seconds to keep retrying while the dispatcher is at capacity (HTTP 429)
+    description: Seconds to retry capacity (429) or explicit unadmitted drain (503) refusals; excludes admitted task execution
     required: false
     default: "900"
   apply-effects:

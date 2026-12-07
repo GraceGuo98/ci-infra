@@ -185,6 +185,8 @@ def call_run(
             if remaining <= 0:
                 return last_status, payload, []
             wait = min(delay * (0.5 + random.random()), remaining)  # noqa: S311  (jitter, not crypto)
+            if wait >= remaining:
+                return last_status, payload, []  # no further attempt fits in the remaining budget
             print(f"dispatcher refused admission ({last_status}); retrying in {wait:.0f}s", flush=True)
             sleep(wait)
             retrying = True
@@ -210,8 +212,14 @@ def call_run(
 
 def _error_payload(exc: urllib.error.HTTPError) -> dict:
     try:
-        payload = json.loads(exc.read(MAX_RESPONSE_BYTES) or b"{}")
-    except (OSError, ValueError):
+        raw = exc.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            return {}
+        length = exc.headers.get("Content-Length") if exc.headers is not None else None
+        if length is not None and (not length.isascii() or not length.isdigit() or int(length) != len(raw)):
+            return {}  # bounded read(size) does not itself reject a truncated Content-Length
+        payload = json.loads(raw or b"{}")
+    except (OSError, ValueError, http.client.HTTPException):
         return {}
     return payload if isinstance(payload, dict) else {}
 
