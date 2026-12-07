@@ -23,6 +23,8 @@ spec:
   # Two, so a rolling update doesn't take the entry point away. MAX_CONCURRENT_TASKS is
   # per replica (2 x 6 = 12), which is what the namespace ResourceQuota is sized for.
   replicas: 2
+  # Two terminating generations may each need the full 39-minute grace, plus startup.
+  progressDeadlineSeconds: 5100
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -38,6 +40,9 @@ spec:
         osdc.io/module: agent-sandbox
     spec:
       serviceAccountName: sandbox-dispatcher
+      # Covers the application's 38-minute deadline, the preStop hook and scheduling
+      # of the final SIGKILL. preStop starts the application drain immediately.
+      terminationGracePeriodSeconds: 2340
       affinity:
         # State the security property directly rather than leaning on the absence of a
         # runtimeClassName: this pod can request task pods, so it must never sit on a node
@@ -89,6 +94,12 @@ spec:
               value: /var/run/secrets/sandboxd/token
             - name: MAX_CONCURRENT_TASKS
               value: "6"
+            # 2100s task deadline plus upload, file RPC, cleanup and response headroom.
+            # This is a bounded best effort, not recovery for a task exceeding it.
+            - name: DRAIN_TIMEOUT_SECONDS
+              value: "2280"
+            - name: DRAIN_SETTLE_SECONDS
+              value: "30"
             # Whether a request with NO Authorization header is refused. A token that IS
             # presented is always verified whatever this says, so this governs one case:
             # the caller that authenticates with nothing. "false" is a rollback switch
@@ -116,10 +127,17 @@ spec:
               readOnly: true
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                # PID 1 is the exec-form Python ENTRYPOINT, with the same non-root UID.
+                # Stop admission BEFORE waiting for endpoint removal. The later kubelet
+                # SIGTERM is harmless; neither signal restarts the application deadline.
+                command: ["/bin/sh", "-c", "kill -TERM 1; sleep 30"]
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000

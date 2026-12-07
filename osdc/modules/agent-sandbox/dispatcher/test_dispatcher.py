@@ -1089,11 +1089,13 @@ class TestServerShape:
             def __init__(self, address, handler):
                 bound["address"] = address
                 bound["handler"] = handler
+                self.server_port = address[1]
 
             def serve_forever(self):
                 bound["served"] = True
 
         monkeypatch.setattr(http_api, "HTTPServerV6", FakeServer)
+        monkeypatch.setattr(entrypoint, "_serve", lambda server, *_: server.serve_forever())
         entrypoint.main()
         assert bound["address"] == ("::", entrypoint.PORT)
         assert bound["handler"] is http_api.Handler

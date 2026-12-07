@@ -22,30 +22,115 @@ The process is split by boundary, one file each, imports running strictly downwa
     sandboxd  the one call into a task pod's sandboxd that runs the task
     tasks     the task table and the claim -> run -> delete loop
     http_api  parse, bound, dispatch, answer
-    __main__  wiring, and nothing else
-
-This file holds no logic on purpose: everything it could plausibly decide is a decision
-that belongs to one of the files above, where it has a test.
+    __main__  process signals, the HTTP serving thread and bounded drain
 """
 
 from __future__ import annotations
 
+import math
 import os
+import signal
+import threading
+import time
 
 import http_api
 import kube
+import tasks
 
 PORT = int(os.environ.get("PORT", "8080"))
+POLL_S = 0.05
+
+
+def _timeouts() -> tuple[float, float]:
+    """The settle interval is inside, rather than added to, the overall drain budget."""
+    timeout = float(os.environ.get("DRAIN_TIMEOUT_SECONDS", "2280"))
+    settle = float(os.environ.get("DRAIN_SETTLE_SECONDS", "30"))
+    if not math.isfinite(timeout) or not math.isfinite(settle) or not 0 <= settle < timeout:
+        raise ValueError("require finite 0 <= DRAIN_SETTLE_SECONDS < DRAIN_TIMEOUT_SECONDS")
+    return timeout, settle
+
+
+def _force_exit(remaining: int | None) -> None:
+    """Last resort: even a stuck business lock or server shutdown must be bounded.
+
+    Do not take _TASKS_LOCK here. No interpreter cleanup, claim deletion or thread join
+    can be guaranteed at this point. stderr is made nonblocking so logging cannot turn
+    the watchdog into another unbounded wait. The count is the last observed snapshot.
+    """
+    try:
+        os.set_blocking(2, False)
+        os.write(
+            2, f"[sandbox-dispatcher] drain deadline exceeded; last observed slots={remaining}; exiting\n".encode()
+        )
+    except OSError:
+        pass
+    os._exit(1)
+
+
+def _serve(server, requested, timeout: float, settle: float) -> None:
+    """Serve until notified, then drain running AND held slots under one deadline.
+
+    shutdown() must run outside serve_forever's thread. Request and task threads are
+    daemons; only the task table decides whether admitted work has actually drained.
+    A separate watchdog stays armed through shutdown/server_close, including waits on
+    locks. Repeated notifications never create another deadline.
+    """
+    serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL_S}, daemon=True)
+    serving.start()
+    while not requested():
+        if not serving.is_alive():
+            server.server_close()
+            raise RuntimeError("HTTP serving thread stopped unexpectedly")
+        time.sleep(POLL_S)
+
+    started = time.monotonic()
+    deadline = started + timeout
+    finished = threading.Event()
+    observed = [None]
+
+    def watchdog() -> None:
+        if not finished.wait(max(0, deadline - time.monotonic())):
+            _force_exit(observed[0])
+
+    threading.Thread(target=watchdog, daemon=True).start()
+    tasks.begin_draining()
+    print(f"[sandbox-dispatcher] draining; deadline in {timeout:g}s", flush=True)
+    while True:
+        observed[0] = tasks.slots_in_use()
+        now = time.monotonic()
+        if now >= deadline:
+            _force_exit(observed[0])
+        if observed[0] == 0 and now - started >= settle:
+            break
+        time.sleep(min(POLL_S, deadline - now))
+    server.shutdown()
+    server.server_close()
+    serving.join(max(0, deadline - time.monotonic()))
+    # The watchdog still covers the close/join path, including a late deadline race.
+    if time.monotonic() >= deadline:
+        _force_exit(observed[0])
+    print("[sandbox-dispatcher] drain complete", flush=True)
+    finished.set()
 
 
 def main() -> None:
+    timeout, settle = _timeouts()
+    stopping = False
+
+    def request_stop(_signum, _frame) -> None:
+        # Python executes signal handlers on the main thread. Assignment alone avoids
+        # taking an Event's internal lock (or any business lock) from a signal handler.
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, request_stop)
     loaded = http_api.manifests()
     server = http_api.HTTPServerV6(("::", PORT), http_api.Handler)
     print(
-        f"[sandbox-dispatcher] listening on [::]:{PORT}, namespace={kube.NAMESPACE}, manifests={sorted(loaded)}",
+        f"[sandbox-dispatcher] listening on [::]:{server.server_port}, namespace={kube.NAMESPACE}, manifests={sorted(loaded)}",
         flush=True,
     )
-    server.serve_forever()
+    _serve(server, lambda: stopping, timeout, settle)
 
 
 if __name__ == "__main__":

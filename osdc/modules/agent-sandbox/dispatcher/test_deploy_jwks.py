@@ -77,7 +77,8 @@ def test_a_failed_fetch_with_keys_in_place_warns_and_continues(tmp_path, failure
     ("existing", "why"),
     [
         (keys(age_s=25 * 3600), "past the 24h limit"),
-        (keys(age_s=23.5 * 3600), "expiring within the hour"),
+        (keys(age_s=23.5 * 3600), "expiring within two hours"),
+        (keys(age_s=22.5 * 3600), "expiring within two hours"),
         (keys(age_s=-3600), "in the future"),
         (keys(key_list=()), "no keys"),
         (json.dumps({"jwks": {"keys": [{"kid": "k"}]}}), "no fetched_at"),
@@ -85,7 +86,17 @@ def test_a_failed_fetch_with_keys_in_place_warns_and_continues(tmp_path, failure
         ("[1]", "not a JSON object"),
         ("{not json", "not valid JSON"),
     ],
-    ids=["stale", "nearly-stale", "future", "empty-set", "no-timestamp", "bool-timestamp", "list", "garbage"],
+    ids=[
+        "stale",
+        "nearly-stale",
+        "rollout-headroom",
+        "future",
+        "empty-set",
+        "no-timestamp",
+        "bool-timestamp",
+        "list",
+        "garbage",
+    ],
 )
 def test_a_failed_fetch_with_unusable_keys_stops_the_deploy(tmp_path, existing, why):
     done = run_block(tmp_path, fake_wait="1", fake_keys=existing)

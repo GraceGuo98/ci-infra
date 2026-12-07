@@ -321,7 +321,7 @@ fi
 # you want. Residual: a deploy interrupted between create and delete leaks one Job.
 # Prints how long an existing key set stays acceptable, or why it is not (exit 1).
 # Checks what can go wrong with a set after it was written: its age (the dispatcher
-# refuses one older than 24h or more than 300s in the future; this also wants an hour left
+# refuses one older than 24h or more than 300s in the future; this also wants two hours left
 # so the set outlives the rest of the deploy) and its shape. Key material
 # is not re-validated here: the refresher is the only writer (its Role can patch only this
 # ConfigMap) and it parses every set with the dispatcher's own PyJWT before writing it,
@@ -329,9 +329,9 @@ fi
 JWKS_USABLE_PY='
 import json, sys, time
 MAX_AGE_S, FUTURE_SKEW_S = 24 * 3600, 300
-# The rollout waits below can take 15 min; a set that expires before this script ends
+# The rollout waits below can take 100 min; a set that expires before this script ends
 # would make "Deployed" a lie. A healthy set, refreshed every 6h, has about 18h left.
-MIN_LEFT_S = 3600
+MIN_LEFT_S = 7200
 def bad(why):
     print(why)
     sys.exit(1)
@@ -354,7 +354,7 @@ if age > MAX_AGE_S:
 if age < -FUTURE_SKEW_S:
     bad(f"timestamped {int(-age)}s in the future")
 if MAX_AGE_S - age < MIN_LEFT_S:
-    bad(f"{int(age)}s old, expiring within the hour")
+    bad(f"{int(age)}s old, expiring within two hours")
 print(f"{int((MAX_AGE_S - age) // 60)} min")
 '
 JWKS_JOB="jwks-refresher-deploy-$(date +%s)"
@@ -463,7 +463,8 @@ kubectl rollout status deployment/sigv4-proxy -n "$NAMESPACE" --timeout=5m
 # the pod would otherwise sit in CreateContainerConfigError behind a green deploy, and
 # the first symptom would be a private clone failing inside a task.
 kubectl rollout status deployment/git-proxy -n "$NAMESPACE" --timeout=5m
-kubectl rollout status deployment/sandbox-dispatcher -n "$NAMESPACE" --timeout=10m
+# A two-replica rollout can wait for two full termination graces plus startup.
+kubectl rollout status deployment/sandbox-dispatcher -n "$NAMESPACE" --timeout=85m
 
 # A signing-key problem recorded above fails the deploy only here, after every step that
 # changes the cluster: exiting before the git-proxy restart left a config change in this

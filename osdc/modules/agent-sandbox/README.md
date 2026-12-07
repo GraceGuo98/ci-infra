@@ -665,6 +665,51 @@ last task runs under `osdc-integration-test-claude-code` (`harness: claude-code`
 Code reads the checkout and returns `execution_file` and a `--json-schema` structured
 output.
 
+## Dispatcher shutdown
+
+SIGTERM starts a bounded drain. Admission and the drain transition share the task-table
+lock, so a reservation either precedes the transition or is refused. `/readyz` becomes
+503, while `/healthz` remains 200 and reports the remaining slots. New `/run` requests
+receive 503 (capacity exhaustion during normal operation remains 429). Drain refusals
+close the connection without reading the remaining upload; streaming clients may see a
+socket error instead of the HTTP response. Status reads and already admitted synchronous
+and asynchronous tasks continue. A finished synchronous task keeps its slot until its
+response, including output files, has been sent or the client has disconnected.
+
+The application allows 2280 seconds from its first observed stop notification. This
+includes a 30-second minimum settle interval for endpoint removal, not an extra sleep
+after tasks finish. The budget covers the maximum 2100-second task deadline, input
+upload, file/API RPC and claim cleanup headroom, and sending the response. These are
+best-effort allowances: per-socket timeouts do not bound every slow peer or API call.
+A separate watchdog enforces the overall deadline, even if a lock or server close
+blocks. It logs the last observed slot count and exits with status 1, without waiting
+for daemon request/task threads or Python cleanup. Successful draining exits 0.
+
+The Pod has a 2340-second termination grace. Its `preStop` sends SIGTERM to Python PID 1
+**before** sleeping for 30 seconds; the application then stops admission while endpoints
+are being removed. The kubelet's later SIGTERM does not reset the deadline. The hook
+consumes the Pod grace; it does not extend it. `/healthz` keeps its existing semantics;
+no new liveness probe is introduced. A rollout may take a long time, so the Deployment
+progress deadline and `deploy.sh` dispatcher rollout wait are both 85 minutes, allowing
+two complete termination graces plus startup. The signing-key fallback requires two
+hours of remaining validity. The workflow's existing 180-minute job and two-hour AWS
+session are unchanged; a slow overall deployment can still exhaust that session.
+
+Ordinary execution/cleanup exceptions record a failed result without leaking a slot;
+a failed worker start abandons its reservation. Retention never prunes held responses.
+Normal claim deletion and the claim's existing `shutdownTime` remain in place. A forced
+exit cannot guarantee `finally` cleanup, result delivery or claim deletion: controller
+reconciliation/claim expiry remain responsible for any orphan, and this change does
+not strengthen their guarantees. It introduces no task migration or durable results.
+Validate endpoint removal, long tasks, claim expiry and rollout timing on staging;
+local process tests cannot establish EKS, gVisor or ingress behavior.
+
+Draining tasks still consume namespace quota while a new Ready replica can admit more
+work. The static quota check's default gate is steady state; use
+`just validate-agent-sandbox-quota --require-scenario rollout-task-capacity` to enforce
+its conservative rollout scenario too. This change adds no global concurrency bound
+and does not enlarge ResourceQuota: a rollout can still encounter quota refusals.
+
 ## Limitations (prototype — read before trusting it)
 
 - **Egress is NOT hard-enforced.** Under IPv6-only AWS VPC-CNI, `NetworkPolicy`
@@ -679,29 +724,11 @@ output.
 - **A cold fleet is slow to answer.** Task pods are created per request, so when no
   fleet node has a free slot the caller waits on Karpenter (1–2 minutes) before the
   clone even starts. The warm pool is at 0, so nothing keeps a pod or node warm.
-- **A dispatcher restart loses in-flight tasks.** Results live in the dispatcher's
-  memory, and a dropped `sandboxd` call kills its task, so a rollout or crash fails every
-  task in flight; the caller has to retry.
+- **Crashes or drain deadlines can lose in-flight tasks.** Results live in dispatcher
+  memory. Graceful shutdown preserves admitted work only within its bounded deadline;
+  a crash or forced exit can break the RPC/response and the caller may need to retry.
 - **Output is trusted as-is.** Nothing validates or gates what a task returns before a
   caller acts on it.
-- **A slot can leak for the life of the pod.** `run_and_record()` releases the slot
-  `start_task()` reserved only by reaching `_finish()`, and nothing holds that if the
-  runner raises. `_run_to_completion()` catches `(ApiError, OSError)`, but
-  `kube._k8s_api()` and `kube._read_token()` raise bare `RuntimeError` from outside
-  `api_request()`'s try block, so those escape — including from the `finally:
-  kube.delete_claim(...)`, which is why a leaked slot does not imply the claim was never
-  created. The entry then stays `"running"` forever: `_prune_locked()` only drops
-  `"done"` ones and `_running_locked()` keeps counting it against
-  `MAX_CONCURRENT_TASKS`. Symptoms are spread out — a waiting `/run` gets no response
-  at all and the handler logs a traceback, `/status` answers `"running"` forever,
-  `/healthz` shows `in_flight` that never drains, and enough leaks turn every later
-  call into a `429`. Reachability is low (an unset `KUBERNETES_SERVICE_HOST`, or the
-  projected token file missing at the moment it is read), but the loss is permanent.
-  **The fix is not simply a `try/finally` around `_finish()`** — `result` is unbound on
-  that path, so it needs a decision about what a crashed task records (a synthetic
-  error result, or dropping the reservation) and whether the exception still
-  propagates. `run_in_background()` needs its own cleanup rather than the same one: a
-  `Thread.start()` that fails leaves the slot reserved with no thread to release it.
 - **The proxy image floats** (`aws-sigv4-proxy:latest`) — digest-pin before
   non-prototype use.
 - **Callers are authenticated, but unbounded.** Every call carries a verified OIDC token
