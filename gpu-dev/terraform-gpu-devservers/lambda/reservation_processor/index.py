@@ -588,6 +588,16 @@ def get_target_az_for_reservation(gpu_type, gpus_requested):
                 logger.info(
                     f"Node {node.metadata.name} in {node_az}: {available_gpus} available GPUs")
 
+        if gpus_requested <= 0 and all_ready_nodes:
+            # CPU types have no GPU resource, so every node reports 0 free and passes
+            # the >= 0 check; binpacking would always pin the alphabetically first
+            # node whether or not it is busy. Pick only the AZ (for the disk) and let
+            # the scheduler or cluster-autoscaler choose the node.
+            azs = [n['az'] for n in all_ready_nodes]
+            target_az = max(set(azs), key=lambda az: (azs.count(az), az))
+            logger.info(f"CPU target for {gpu_type}: az={target_az}, no node pin")
+            return target_az, None
+
         if candidate_nodes:
             # Binpacking: pack into the most-loaded node that still fits the request.
             # Sort by free GPUs ASC so the fullest node comes first; ties broken by node name
@@ -10541,7 +10551,7 @@ def process_extend_reservation_action(record: dict[str, Any]) -> bool:
             MAX_TOTAL_HOURS = 48
             launched_at = reservation.get("launched_at")
             has_unlimited_extensions = (
-                reservation.get("gpu_count") == 1
+                reservation.get("gpu_count", 0) <= 1
                 and reservation.get("user_id") in UNLIMITED_EXTENSION_USER_ALLOWLIST
             )
             if launched_at and not has_unlimited_extensions:
@@ -10564,7 +10574,7 @@ def process_extend_reservation_action(record: dict[str, Any]) -> bool:
                     f"Extension approved: total duration will be {total_duration:.1f}h / {MAX_TOTAL_HOURS}h max")
             elif has_unlimited_extensions:
                 logger.info(
-                    f"Extension approved: allowlisted user {reservation.get('user_id')} has no total duration limit for single-GPU reservations"
+                    f"Extension approved: allowlisted user {reservation.get('user_id')} has no total duration limit for CPU and single-GPU reservations"
                 )
 
             logger.info(

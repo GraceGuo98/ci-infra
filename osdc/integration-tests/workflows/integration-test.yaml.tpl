@@ -779,6 +779,28 @@ jobs:
             echo "INFO: /etc/containerd/certs.d not visible from container (expected)"
             echo "PASS: Container pulled successfully through Harbor"
           fi
+      # BEGIN_NETWORK_POLICY
+      # harbor-system admits only Harbor's own pods (base/kubernetes/harbor-networkpolicy.yaml),
+      # and the VPC CNI node agent drops what a NetworkPolicy denies rather than refusing it:
+      # only a timeout proves the policy is enforced. A refusal means the Service has no endpoints.
+      - name: Verify runner pods cannot reach Harbor internals
+        shell: bash
+        run: |
+          host=harbor-redis.harbor-system.svc.cluster.local
+          port=6379
+          addr="$(getent ahosts "$host" | awk 'NR == 1 { print $1 }' || true)"
+          if [ -z "$addr" ]; then
+            echo "FAIL: $host does not resolve"; exit 1
+          fi
+          echo "$host resolves to $addr"
+          rc=0
+          timeout 10 bash -c "exec 3<>/dev/tcp/$addr/$port" || rc=$?
+          case "$rc" in
+            124) echo "PASS: connecting to $host:$port timed out" ;;
+            0) echo "FAIL: $host:$port is reachable from a runner pod"; exit 1 ;;
+            *) echo "FAIL: connecting to $host:$port ended with exit $rc (refused or errored), not a timeout"; exit 1 ;;
+          esac
+      # END_NETWORK_POLICY
   # END_ARC_RUNNERS
 
   # BEGIN_ARC_RUNNERS
@@ -895,9 +917,10 @@ jobs:
   # with no OIDC token and admits this job under the osdc-integration-test manifest,
   # (3) it clones a public repo anonymously with no GitHub credential on the runner or
   # in the agent, (4) it really invokes Bedrock — through sigv4-proxy, which holds the
-  # AWS credential so the sandbox holds none at all — and (5) concurrent requests
+  # AWS credential so the sandbox holds none at all — (5) concurrent requests
   # each get their own gVisor pod, which is what makes the fleet scale out instead of
-  # queueing.
+  # queueing, and (6) files travel both ways: input files reach the task pod and
+  # /workspace/outputs comes back to the runner.
   test-agent-sandbox:
     runs-on: { group: "{{RUNNER_GROUP}}", labels: ["{{PREFIX}}l-x86iamx-8-32"] }
     # id-token: the job authenticates to the dispatcher with its OIDC token. That token
@@ -992,6 +1015,146 @@ jobs:
             exit 1
           fi
           echo "PASS: Bedrock InvokeModel via sigv4-proxy returned a report — the sandbox signed nothing itself"
+      # The same call through the module's GitHub Action, the way workflows make it: the
+      # action mints the token, sends the request and sets the outputs. Referenced by full
+      # path, since OSDC cannot run a relative `uses: ./...` action.
+      - name: Run a task through the agent-sandbox action
+        id: sandbox-action
+        uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@main
+        with:
+          manifest: osdc-integration-test
+          repo: pytorch/pytorch
+          ref: main
+          task: List the top-level files.
+      - name: The action returns the task's result
+        shell: bash
+        env:
+          TASK_ID: ${{ steps.sandbox-action.outputs.task-id }}
+          REPORT: ${{ steps.sandbox-action.outputs.report }}
+          RESULT_FILE: ${{ steps.sandbox-action.outputs.result-file }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TASK_ID" =~ ^[0-9a-f]{12}$ ]]; then
+            echo "FAIL: the action set no task id (got '$TASK_ID')"
+            exit 1
+          fi
+          if [ -z "$REPORT" ]; then
+            echo "FAIL: the action returned an empty report"
+            exit 1
+          fi
+          if ! grep -q '"cloned": *true' "$RESULT_FILE"; then
+            echo "FAIL: the action's result-file does not show a clone"
+            cat "$RESULT_FILE"
+            exit 1
+          fi
+          echo "PASS: the agent-sandbox action ran task $TASK_ID and returned its report"
+      # The claude-code harness: Claude Code runs in the task pod with the caller's args, on
+      # the dispatcher's default model through sigv4-proxy. It starts in the empty
+      # /workspace/run, so --allowedTools lets it read the checkout (`//` marks an absolute
+      # path; no --add-dir, which would load the checkout's own .claude/ skills and
+      # agents, as pytorch's hardened review does); --tools keeps it to reading, and
+      # --json-schema checks that structured output comes back too.
+      - name: Run Claude Code through the sandbox (claude-code harness)
+        id: claude-code
+        uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@main
+        with:
+          manifest: osdc-integration-test-claude-code
+          repo: pytorch/pytorch
+          ref: main
+          task: Read /workspace/repo/README.md and give the project's name.
+          harness-args: >-
+            --tools Read,Grep,Glob --max-turns 10
+            --allowedTools "Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**)"
+            --json-schema '{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}'
+      - name: Claude Code's run came back
+        shell: bash
+        env:
+          CONCLUSION: ${{ steps.claude-code.outputs.conclusion }}
+          EXECUTION_FILE: ${{ steps.claude-code.outputs.execution_file }}
+          STRUCTURED_OUTPUT: ${{ steps.claude-code.outputs.structured_output }}
+          REPORT: ${{ steps.claude-code.outputs.report }}
+        run: |
+          set -euo pipefail
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "FAIL: the claude-code task concluded '$CONCLUSION'"
+            exit 1
+          fi
+          if [ -z "$REPORT" ]; then
+            echo "FAIL: Claude Code returned an empty report"
+            exit 1
+          fi
+          # execution_file is base-action's: a JSON array of the run's messages, ending in
+          # its result.
+          python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); assert m[-1]["type"] == "result", m[-1]' "$EXECUTION_FILE" \
+            || { echo "FAIL: execution_file is not a run ending in a result"; exit 1; }
+          python3 -c 'import json, sys; assert json.loads(sys.argv[1])["name"]' "$STRUCTURED_OUTPUT" \
+            || { echo "FAIL: structured_output has no name: '$STRUCTURED_OUTPUT'"; exit 1; }
+          # A run that could not read the checkout still ends in success, with a name like
+          # "UNKNOWN: could not read ...". So require a Read under /workspace/repo/ whose
+          # result is not an error: pair each tool_use with its tool_result.
+          python3 - "$EXECUTION_FILE" <<'EOF' \
+            || { echo "FAIL: Claude Code read nothing from the checkout"; exit 1; }
+          import json, sys
+          messages = json.load(open(sys.argv[1]))
+          def blocks(kind):
+              for m in messages:
+                  content = (m.get("message") or {}).get("content")
+                  for b in content if isinstance(content, list) else []:
+                      if isinstance(b, dict) and b.get("type") == kind:
+                          yield b
+          reads = {b["id"]: b["input"].get("file_path", "") for b in blocks("tool_use") if b.get("name") == "Read"}
+          done = [reads[b["tool_use_id"]] for b in blocks("tool_result")
+                  if b.get("tool_use_id") in reads and not b.get("is_error")]
+          assert any(p.startswith("/workspace/repo/") for p in done), f"read {done}, tried {sorted(reads.values())}"
+          print("read:", done)
+          EOF
+          echo "PASS: Claude Code ran in the sandbox and returned its run and structured output"
+      # Input files: the action sends a runner file with /run, the dispatcher writes it
+      # into the task pod through sandboxd's file API on :8080 (open only to the
+      # dispatcher, sandbox-task-ingress in networkpolicy.yaml), and Claude Code reads it
+      # at /workspace/inputs/. The token is random per run, so an answer carrying it
+      # proves the file arrived. The file sits in the workspace, which the job and the
+      # action's step share inside the container.
+      - name: Write an input file for the sandbox
+        id: input-file
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          printf '%s\n' "$TOKEN" > agent-sandbox-input-token.txt
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+      - name: Send an input file to Claude Code in the sandbox
+        id: claude-input
+        uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@main
+        with:
+          manifest: osdc-integration-test-claude-code
+          repo: pytorch/pytorch
+          ref: main
+          input-files: agent-sandbox-input-token.txt
+          task: Read /workspace/inputs/agent-sandbox-input-token.txt and return the token it holds, exactly as written.
+          harness-args: >-
+            --tools Read --max-turns 5
+            --allowedTools "Read(//workspace/inputs/**)"
+            --json-schema '{"type":"object","required":["token"],"properties":{"token":{"type":"string"}}}'
+      - name: Claude Code read the input file
+        shell: bash
+        env:
+          CONCLUSION: ${{ steps.claude-input.outputs.conclusion }}
+          STRUCTURED_OUTPUT: ${{ steps.claude-input.outputs.structured_output }}
+          TOKEN: ${{ steps.input-file.outputs.token }}
+        run: |
+          set -euo pipefail
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "FAIL: the input-file task concluded '$CONCLUSION'"
+            exit 1
+          fi
+          GOT=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["token"].strip())' "$STRUCTURED_OUTPUT") \
+            || { echo "FAIL: structured_output has no token: '$STRUCTURED_OUTPUT'"; exit 1; }
+          if [ "$GOT" != "$TOKEN" ]; then
+            echo "FAIL: Claude Code returned '$GOT', not the token in the input file ('$TOKEN')"
+            exit 1
+          fi
+          echo "PASS: an input file sent with /run reached the task pod at /workspace/inputs/"
       # The one ref `git clone --branch` could never resolve. Only a live cluster proves
       # the fetch-then-checkout path works against real GitHub: the unit tests drive a
       # local file:// repo, which says nothing about whether refs/pull/N/head is
