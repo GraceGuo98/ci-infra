@@ -91,8 +91,11 @@ def test_current_steady_budget(documents):
     assert steady.storage_limits == 244 * 1024**3
     assert report.scenarios["dispatcher-refresh"].cpu_limits == 27700
     assert report.scenarios["refresh-overlap"].cpu_limits == 27900
-    assert report.scenarios["all-rollouts"].cpu_limits == 28900
-    assert report.scenarios["rollout-task-capacity"].cpu_limits == 39700
+    assert report.scenarios["steady-refresh"].cpu_limits == 27200
+    assert report.scenarios["dispatcher-termination"].cpu_limits == 28200
+    assert report.scenarios["all-rollouts"].cpu_limits == 30400
+    assert report.scenarios["rollout-task-capacity"].cpu_limits == 52200
+    assert report.scenarios["rollout-task-capacity"].pods == 33
     assert report.scenarios["unreclaimed-sandbox"].cpu_limits == 29000
 
 
@@ -105,6 +108,68 @@ def test_scale_and_warm_pool_follow_rendered_input(documents):
     assert report.scenarios["steady"].pods == 27
 
 
+def test_warm_pool_requires_explicit_replicas(documents, capsys):
+    pool = resource(documents, "SandboxWarmPool", "sandbox-task")["spec"]
+    del pool["replicas"]
+    code, output = run_cli(documents, capsys)
+    assert code == 2
+    assert "CRD defaults to 1" in output.err
+    pool["replicas"] = 0
+    assert analyze(documents).warm_pods == 0
+    pool["replicas"] = 1
+    assert analyze(documents).warm_pods == 1
+    assert run_cli(documents, capsys)[0] == 1
+
+
+def test_routine_refresh_is_a_required_budget(documents, capsys):
+    resource(documents, "ResourceQuota", "ai-sandbox")["spec"]["hard"]["limits.cpu"] = "27"
+    code, output = run_cli(documents, capsys)
+    assert code == 1
+    assert "PASS steady " in output.out
+    assert "FAIL steady-refresh " in output.out
+    assert "deficit=200m" in output.out
+
+
+@pytest.mark.parametrize(
+    "dimension",
+    [
+        "pods",
+        "requests.cpu",
+        "limits.cpu",
+        "requests.memory",
+        "limits.memory",
+        "requests.ephemeral-storage",
+        "limits.ephemeral-storage",
+    ],
+)
+def test_each_required_dimension_has_independent_limit(documents, capsys, dimension):
+    demand = analyze(documents).scenarios["steady-refresh"].budget()
+    hard = resource(documents, "ResourceQuota", "ai-sandbox")["spec"]["hard"]
+    for name, amount in demand.items():
+        hard[name] = f"{amount + 100}m" if name.endswith(".cpu") else str(amount + 100)
+    hard[dimension] = f"{demand[dimension] - 1}m" if dimension.endswith(".cpu") else str(demand[dimension] - 1)
+    code, output = run_cli(documents, capsys)
+    assert code == 1
+    lines = output.out.split("FAIL steady-refresh ")[1].splitlines()[1:8]
+    assert [line.strip().split(":")[0] for line in lines if "deficit=" in line] == [dimension]
+
+
+def test_recreate_has_no_old_generation_overlap(documents):
+    dispatcher = resource(documents, "Deployment", "sandbox-dispatcher")["spec"]
+    dispatcher["strategy"] = {"type": "Recreate"}
+    report = analyze(documents)
+    assert report.scenarios["rollout-task-capacity"] == report.scenarios["steady-refresh"]
+
+
+def test_unregistered_required_scenario_fails_closed(documents, monkeypatch, capsys):
+    import validate_quota
+
+    monkeypatch.setattr(validate_quota, "SCENARIOS", {**validate_quota.SCENARIOS, "missing": True})
+    code, output = run_cli(documents, capsys)
+    assert code == 2
+    assert "registry" in output.err
+
+
 def run_cli(documents, capsys, *args):
     code = main(list(args), stdin=io.StringIO(yaml.safe_dump_all(documents)))
     return code, capsys.readouterr()
@@ -115,7 +180,7 @@ def test_diagnostics_do_not_silently_become_required(documents, capsys):
     assert code == 0
     assert "WARN all-rollouts" in out.out
     assert "limits.cpu" in out.out
-    assert "deficit=900m" in out.out
+    assert "deficit=2400m" in out.out
     assert "PASS steady" in out.out
     code, out = run_cli(documents, capsys, "--require-scenario", "all-rollouts")
     assert code == 1

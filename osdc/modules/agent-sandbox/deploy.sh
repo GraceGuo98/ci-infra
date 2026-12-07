@@ -50,7 +50,7 @@ NAMESPACE=ai-sandbox
 # --- Quota preflight: render once, before image pushes or cluster mutations ---
 # Resource values are final after Kustomize; the substitutions below change only
 # image/config strings. Reuse this exact render for apply so validation cannot read
-# one tree and deploy another. Only steady full load blocks by default; additional
+# one tree and deploy another. Steady load plus routine refresh blocks by default; additional
 # headroom scenarios remain visible diagnostics pending a maintainer policy decision.
 BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/")
 printf '%s\n' "$BASE_MANIFESTS" | uv run "$MODULE_DIR/scripts/python/validate_quota.py" -
@@ -452,6 +452,19 @@ fi
 # there is nothing to annotate and no restart to force: the webhook injects the token
 # when the pod is admitted, and a token-less proxy window cannot open.
 
+# A signing-key problem recorded above fails only after every necessary cluster
+# change, including restart, prune and credential revocation. Do not occupy the
+# deployment lock with long watches when failure is already certain.
+if [[ -n "$GIT_PROXY_RESTART_FAILED" ]]; then
+  echo "[agent-sandbox] ERROR: ${GIT_PROXY_RESTART_FAILED}" >&2
+fi
+if [[ -n "$JWKS_FATAL" ]]; then
+  echo "[agent-sandbox] ERROR: ${JWKS_FATAL}" >&2
+fi
+if [[ -n "$GIT_PROXY_RESTART_FAILED$JWKS_FATAL" ]]; then
+  exit 1
+fi
+
 # Not `|| true`: these are the only commands that verify the deploy worked, and the step
 # above them removes a credential. A crash-looping new pod leaves the old one serving,
 # and swallowing the failure tells the operator it succeeded. There is no task rollout to
@@ -463,21 +476,8 @@ kubectl rollout status deployment/sigv4-proxy -n "$NAMESPACE" --timeout=5m
 # the pod would otherwise sit in CreateContainerConfigError behind a green deploy, and
 # the first symptom would be a private clone failing inside a task.
 kubectl rollout status deployment/git-proxy -n "$NAMESPACE" --timeout=5m
-# A two-replica rollout can wait for two full termination graces plus startup.
+# Wait for updated availability; this does NOT establish that old Pods finished drain.
 kubectl rollout status deployment/sandbox-dispatcher -n "$NAMESPACE" --timeout=85m
-
-# A signing-key problem recorded above fails the deploy only here, after every step that
-# changes the cluster: exiting before the git-proxy restart left a config change in this
-# deploy unapplied, and the re-run then read that config as unchanged and never restarted.
-if [[ -n "$GIT_PROXY_RESTART_FAILED" ]]; then
-  echo "[agent-sandbox] ERROR: ${GIT_PROXY_RESTART_FAILED}" >&2
-fi
-if [[ -n "$JWKS_FATAL" ]]; then
-  echo "[agent-sandbox] ERROR: ${JWKS_FATAL}" >&2
-fi
-if [[ -n "$GIT_PROXY_RESTART_FAILED$JWKS_FATAL" ]]; then
-  exit 1
-fi
 
 echo "[agent-sandbox] Deployed. The sandbox is callable from arc-runners like buildkitd,"
 echo "by a job presenting its GitHub OIDC token under a capability manifest; each call runs"

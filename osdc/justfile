@@ -224,6 +224,9 @@ deploy cluster:
         [[ $REPLY =~ ^[Yy]$ ]] || { echo "Cancelled."; exit 1; }
     fi
 
+    # Reject invalid selected module budgets before base/Tofu/audit mutations.
+    just preflight-modules "$CLUSTER"
+
     # Deploy audit logging (after confirmation to avoid orphaned "started" entries)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
     DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy")
@@ -443,9 +446,6 @@ deploy-module cluster module force="":
     REGION=$(uv run {{CFG}} "$CLUSTER" region)
     CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
 
-    # Ensure kubectl is configured for the target cluster
-    just kubeconfig "$CLUSTER"
-
     echo ""
     echo "━━━ MODULE: $MODULE ━━━"
 
@@ -464,6 +464,12 @@ deploy-module cluster module force="":
         echo "Error: module '$MODULE' not found in modules/ or upstream."
         exit 1
     fi
+
+    if [[ "$MODULE" == "agent-sandbox" ]]; then
+        just validate-agent-sandbox-quota
+    fi
+    # Configure the target only after the offline gate, before any cluster operation.
+    just kubeconfig "$CLUSTER"
 
     # Deploy audit logging — record start (command-level + module-level)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
@@ -1971,7 +1977,23 @@ _configure-harbor-projects:
 # Offline agent-sandbox budget check (no kubeconfig, AWS, or cluster API calls).
 # Pass --require-scenario <name> to also enforce a diagnostic reserve scenario.
 validate-agent-sandbox-quota *args:
-    kubectl kustomize "{{UPSTREAM}}/modules/agent-sandbox/kubernetes/base/" | uv run "{{UPSTREAM}}/modules/agent-sandbox/scripts/python/validate_quota.py" - {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{UPSTREAM}}/scripts/mise-activate.sh"
+    MODULE_DIR="{{ROOT}}/modules/agent-sandbox"
+    [[ -d "$MODULE_DIR" ]] || MODULE_DIR="{{UPSTREAM}}/modules/agent-sandbox"
+    kubectl kustomize "$MODULE_DIR/kubernetes/base/" | uv run "$MODULE_DIR/scripts/python/validate_quota.py" - {{args}}
+
+# Shared by manual full deploy and reusable staging workflows. No AWS/kubeconfig use.
+preflight-modules cluster:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{UPSTREAM}}/scripts/mise-activate.sh"
+    for module in $(uv run {{CFG}} "{{cluster}}" modules); do
+        if [[ "$module" == "agent-sandbox" ]]; then
+            just validate-agent-sandbox-quota
+        fi
+    done
 
 # Run all tests across the project
 test:

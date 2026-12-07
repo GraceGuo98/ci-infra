@@ -23,7 +23,7 @@ spec:
   # Two, so a rolling update doesn't take the entry point away. MAX_CONCURRENT_TASKS is
   # per replica (2 x 6 = 12), which is what the namespace ResourceQuota is sized for.
   replicas: 2
-  # Two terminating generations may each need the full 39-minute grace, plus startup.
+  # Progress deadline, not a bound on when old terminating Pods finish draining.
   progressDeadlineSeconds: 5100
   strategy:
     type: RollingUpdate

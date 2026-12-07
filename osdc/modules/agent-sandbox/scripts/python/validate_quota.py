@@ -1,7 +1,7 @@
 """Deployment preflight for agent-sandbox's declared namespace resource budget.
 
 Input is a final Kustomize render (stdin or a file), not a live cluster snapshot.
-Only steady full load is required by default. Other scenarios are diagnostics until
+Steady full load including one routine JWKS refresh is required by default. Other scenarios are diagnostics until
 explicitly selected with --require-scenario; none is an upper bound on runtime use.
 No quota is changed. This is deliberately a validator for this module, not a generic
 Kubernetes admission simulator: unsupported accounting features fail explicitly.
@@ -28,22 +28,29 @@ BYTE_UNITS = {
     **{f"{u}i": 1024**i for i, u in enumerate("KMGTPE", 1)},
     **{u: 1000**i for i, u in enumerate("kMGTPE", 1)},
 }
-DIMENSIONS = (
-    "pods",
-    "requests.cpu",
-    "limits.cpu",
-    "requests.memory",
-    "limits.memory",
-    "requests.ephemeral-storage",
-    "limits.ephemeral-storage",
-)
-OPTIONAL_SCENARIOS = (
-    "dispatcher-refresh",
-    "refresh-overlap",
-    "all-rollouts",
-    "rollout-task-capacity",
-    "unreclaimed-sandbox",
-)
+DIMENSION_FIELDS = {
+    "pods": "pods",
+    "requests.cpu": "cpu_requests",
+    "limits.cpu": "cpu_limits",
+    "requests.memory": "memory_requests",
+    "limits.memory": "memory_limits",
+    "requests.ephemeral-storage": "storage_requests",
+    "limits.ephemeral-storage": "storage_limits",
+}
+DIMENSIONS = tuple(DIMENSION_FIELDS)
+# One registry governs both CLI choices and default gates. The termination scenarios
+# cover one complete old generation; repeated rollovers/GC backlog remain unbounded.
+SCENARIOS = {
+    "steady": True,
+    "steady-refresh": True,
+    "dispatcher-refresh": False,
+    "refresh-overlap": False,
+    "dispatcher-termination": False,
+    "all-rollouts": False,
+    "rollout-task-capacity": False,
+    "unreclaimed-sandbox": False,
+}
+OPTIONAL_SCENARIOS = tuple(name for name, required in SCENARIOS.items() if not required)
 
 
 def _quantity(value: str | int, units: dict[str, int]) -> int:
@@ -93,6 +100,9 @@ class Resources:
     def __mul__(self, count: int) -> Resources:
         return Resources(*(value * count for value in astuple(self)))
 
+    def budget(self) -> dict[str, int]:
+        return {dimension: getattr(self, field) for dimension, field in DIMENSION_FIELDS.items()}
+
 
 def pod_resources(spec: dict) -> Resources:
     """Sum ordinary containers. Reject features requiring additional admission rules.
@@ -111,7 +121,7 @@ def pod_resources(spec: dict) -> Resources:
     for container in containers:
         resources = container.get("resources", {})
         requests, limits = resources.get("requests", {}), resources.get("limits", {})
-        values = []
+        values = {}
         for name, parser in (("cpu", parse_cpu), ("memory", parse_bytes), ("ephemeral-storage", parse_bytes)):
             if name not in limits and (name != "ephemeral-storage" or name in requests):
                 raise ValueError(f"container {container.get('name')}: explicit {name} limit required")
@@ -119,8 +129,9 @@ def pod_resources(spec: dict) -> Resources:
             request = parser(requests.get(name, limits.get(name, 0)))
             if request > limit:
                 raise ValueError(f"container {container.get('name')}: {name} request exceeds limit")
-            values.extend((request, limit))
-        total += Resources(0, *values)
+            values[DIMENSION_FIELDS[f"requests.{name}"]] = request
+            values[DIMENSION_FIELDS[f"limits.{name}"]] = limit
+        total += Resources(**values)
     return total
 
 
@@ -230,8 +241,12 @@ def analyze(documents: list[dict], namespace: str = "ai-sandbox", extra_sandboxe
             if isinstance(pods, bool) or not isinstance(pods, (str, int)) or not re.fullmatch(r"\d+", str(pods)):
                 raise ValueError(f"ResourceQuota/{name}: pods must be a non-negative integer")
             quotas[name] = Resources(
-                int(pods),
-                *(parse_cpu(hard[key]) if key.endswith(".cpu") else parse_bytes(hard[key]) for key in DIMENSIONS[1:]),
+                pods=int(pods),
+                **{
+                    DIMENSION_FIELDS[key]: parse_cpu(hard[key]) if key.endswith(".cpu") else parse_bytes(hard[key])
+                    for key in DIMENSIONS
+                    if key != "pods"
+                },
             )
         elif kind == "Deployment":
             if (
@@ -247,7 +262,9 @@ def analyze(documents: list[dict], namespace: str = "ai-sandbox", extra_sandboxe
             )
         elif kind == "SandboxWarmPool":
             template = required("SandboxTemplate", spec["sandboxTemplateRef"]["name"])
-            pools[name] = (pod(template["podTemplate"]["spec"]), _count(spec.get("replicas", 0), "WarmPool replicas"))
+            if "replicas" not in spec:
+                raise ValueError(f"SandboxWarmPool/{name}: explicit replicas required (CRD defaults to 1)")
+            pools[name] = (pod(template["podTemplate"]["spec"]), _count(spec["replicas"], "WarmPool replicas"))
         elif kind == "CronJob":
             job = spec["jobTemplate"]["spec"]
             if name != "jwks-refresher" or spec.get("concurrencyPolicy") != "Forbid" or job.get("parallelism", 1) != 1:
@@ -278,20 +295,30 @@ def analyze(documents: list[dict], namespace: str = "ai-sandbox", extra_sandboxe
     warm = sum((p * n for p, n in pools.values()), Resources())
     steady = standing + warm + task * slots
     dispatcher_extra = dispatcher_pod * surge
-    all_surges = sum((p * n for p, _, n in deployments.values()), Resources())
+    old_dispatchers = replicas if dispatcher.get("strategy", {}).get("type") != "Recreate" else 0
+    all_terminating = sum(
+        (
+            p * n
+            for name, (p, n, _) in deployments.items()
+            if required("Deployment", name).get("strategy", {}).get("type") != "Recreate"
+        ),
+        Resources(),
+    )
     return Report(
         slots,
         warm.pods,
         quotas,
         {
             "steady": steady,
+            "steady-refresh": steady + cron,
             # These two isolate infrastructure headroom at steady task concurrency.
             "dispatcher-refresh": steady + dispatcher_extra + cron,
             "refresh-overlap": steady + dispatcher_extra + cron * 2,
-            "all-rollouts": steady + all_surges + cron * 2,
-            # Surge replicas can also accept cap tasks each. Report that separately;
-            # the preceding infrastructure-only scenarios are NOT rollout safety bounds.
-            "rollout-task-capacity": steady + dispatcher_extra + task * (cap * surge) + cron,
+            "dispatcher-termination": steady + dispatcher_pod * old_dispatchers + cron,
+            "all-rollouts": steady + all_terminating + cron * 2,
+            # One complete old generation may still own tasks while the new generation
+            # accepts its full cap. maxSurge does not bound terminating Pods.
+            "rollout-task-capacity": steady + dispatcher_pod * old_dispatchers + task * (cap * old_dispatchers) + cron,
             "unreclaimed-sandbox": steady + task * extra_sandboxes,
         },
     )
@@ -331,15 +358,18 @@ def main(argv=None, *, stdin: TextIO | None = None) -> int:
         report = analyze(
             [doc for doc in yaml.safe_load_all(text) if doc is not None], args.namespace, args.extra_sandboxes
         )
+        if report.scenarios.keys() != SCENARIOS.keys():
+            raise ValueError("quota scenario registry and computed scenarios differ")
     except (ValueError, KeyError, TypeError, AttributeError, StopIteration, OSError, yaml.YAMLError) as error:
         print(f"ERROR invalid quota input: {error}", file=sys.stderr)
         return 2
     print(f"namespace={args.namespace} steady-task-slots={report.slots} warm-pods={report.warm_pods}")
     failed = False
     for scenario, demand in report.scenarios.items():
-        required = scenario == "steady" or scenario in args.require_scenario
+        required = SCENARIOS[scenario] or scenario in args.require_scenario
         for name, hard in report.quotas.items():
-            pairs = list(zip(DIMENSIONS, astuple(demand), astuple(hard), strict=True))
+            needs, limits = demand.budget(), hard.budget()
+            pairs = [(dimension, needs[dimension], limits[dimension]) for dimension in DIMENSIONS]
             exceeds = any(need > limit for _, need, limit in pairs)
             failed |= required and exceeds
             status = ("FAIL" if required else "WARN") if exceeds else "PASS"
@@ -354,7 +384,7 @@ def main(argv=None, *, stdin: TextIO | None = None) -> int:
     print(
         "Static declared budget only: excludes live usage, unbounded terminating/GC backlog, admission mutation, "
         "and node capacity. Infrastructure-only surge scenarios hold task concurrency at steady; "
-        "see rollout-task-capacity for surge dispatchers accepting tasks."
+        "see rollout-task-capacity for one complete old/new dispatcher generation overlap."
     )
     return int(failed)
 

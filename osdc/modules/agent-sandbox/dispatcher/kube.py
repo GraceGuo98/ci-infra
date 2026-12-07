@@ -15,6 +15,7 @@ through sandboxd (sandboxd.py).
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import functools
 import json
@@ -252,5 +253,11 @@ def delete_claim(task_id: str) -> None:
     """Delete the claim, and with it the Sandbox and its pod. Not fatal — shutdownTime is the backstop."""
     try:
         api_request("DELETE", f"{CLAIMS_PATH}/sandbox-task-{task_id}", body={"propagationPolicy": "Background"})
-    except (ApiError, OSError) as exc:
-        print(f"[sandbox-dispatcher] delete sandbox-task-{task_id} failed (shutdownTime will collect it): {exc}")
+    except Exception as exc:
+        # A failed/truncated DELETE response must not replace a successful run and its
+        # output files. Cleanup is best effort; do not leak exception text/credentials.
+        with contextlib.suppress(OSError):
+            print(
+                f"[sandbox-dispatcher] delete sandbox-task-{task_id} failed "
+                f"(shutdownTime will collect it): {type(exc).__name__}"
+            )

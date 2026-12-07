@@ -194,10 +194,10 @@ def _last_json_object(text: str) -> dict | None:
 
 
 def _running_locked() -> int:
-    """Slots taken: tasks in flight, and finished ones whose response is still being sent
-    (`held`). Callers hold _TASKS_LOCK, which is not reentrant, so this cannot go through
+    """Slots taken: tasks in flight, worker-held file memory and HTTP response ownership.
+    Callers hold _TASKS_LOCK, which is not reentrant, so this cannot go through
     slots_in_use()."""
-    return sum(1 for t in _TASKS.values() if t["state"] == "running" or t.get("held"))
+    return sum(1 for t in _TASKS.values() if t["state"] == "running" or t.get("held") or t.get("response_pending"))
 
 
 def _prune_locked(now: float) -> None:
@@ -210,7 +210,10 @@ def _prune_locked(now: float) -> None:
     stale = [
         tid
         for tid, t in _TASKS.items()
-        if t["state"] == "done" and not t.get("held") and now - t["finished_at"] > RESULT_RETENTION_S
+        if t["state"] == "done"
+        and not t.get("held")
+        and not t.get("response_pending")
+        and now - t["finished_at"] > RESULT_RETENTION_S
     ]
     for tid in stale:
         del _TASKS[tid]
@@ -222,12 +225,14 @@ def _finish(task_id: str, record: dict, hold: bool = False) -> None:
         # running one, and losing the field here would make every finished task
         # readable by any caller.
         owner = _TASKS.get(task_id, {}).get("owner", "")
+        response_pending = _TASKS.get(task_id, {}).get("response_pending", False)
         _TASKS[task_id] = {
             "state": "done",
             "record": record,
             "finished_at": time.monotonic(),
             "owner": owner,
             "held": hold,
+            "response_pending": response_pending,
         }
 
 
@@ -242,7 +247,21 @@ def abandon(task_id: str) -> None:
     too, and would be dropped."""
     with _TASKS_LOCK:
         if _TASKS.get(task_id, {}).get("state") == "running":
-            del _TASKS[task_id]
+            if _TASKS[task_id].get("response_pending"):
+                _TASKS[task_id]["state"] = "abandoned"
+            else:
+                del _TASKS[task_id]
+
+
+def release_response(task_id: str) -> None:
+    """Release only HTTP's ownership, independently of worker execution/file memory."""
+    with _TASKS_LOCK:
+        task = _TASKS.get(task_id)
+        if task is not None:
+            if task["state"] == "abandoned":
+                del _TASKS[task_id]
+            else:
+                task["response_pending"] = False
 
 
 def release(task_id: str) -> None:
@@ -252,7 +271,7 @@ def release(task_id: str) -> None:
             _TASKS[task_id]["held"] = False
 
 
-def start_task(owner: str) -> str | None:
+def start_task(owner: str, *, response_pending: bool = False) -> str | None:
     """Reserve a slot, or return None at capacity. Drain/id failures have distinct types.
 
     `owner` is the Grant's caller. It is recorded now rather than derived later because
@@ -273,7 +292,13 @@ def start_task(owner: str) -> str | None:
         for _ in range(8):
             task_id = uuid.uuid4().hex[:12]
             if task_id not in _TASKS:
-                _TASKS[task_id] = {"state": "running", "result": {}, "finished_at": 0.0, "owner": owner}
+                _TASKS[task_id] = {
+                    "state": "running",
+                    "result": {},
+                    "finished_at": 0.0,
+                    "owner": owner,
+                    "response_pending": response_pending,
+                }
                 return task_id
     raise TaskIdUnavailable("unable to allocate a task id")
 
@@ -291,7 +316,7 @@ def status(task_id: str, owner: str) -> dict | None:
     """
     with _TASKS_LOCK:
         task = _TASKS.get(task_id)
-        if task is None or task.get("owner") != owner:
+        if task is None or task.get("owner") != owner or task["state"] == "abandoned":
             return None
         if task["state"] == "running":
             return {"state": "running", "task_id": task_id}

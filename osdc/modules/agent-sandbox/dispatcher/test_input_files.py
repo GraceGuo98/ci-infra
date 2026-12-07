@@ -235,21 +235,21 @@ def test_a_content_length_past_any_manifests_ceiling_is_refused_before_reading(s
 
 
 def _watch(monkeypatch):
-    """Events for a slot being reserved and given back, to synchronise with the handler."""
+    """Observe reservation and final HTTP ownership release, after abandon's cleanup."""
     reserved, abandoned = threading.Event(), threading.Event()
-    real_start, real_abandon = tasks.start_task, tasks.abandon
+    real_start, real_release = tasks.start_task, tasks.release_response
 
-    def start(owner):
-        task_id = real_start(owner)
+    def start(owner, **kwargs):
+        task_id = real_start(owner, **kwargs)
         reserved.set()
         return task_id
 
-    def abandon(task_id):
-        real_abandon(task_id)
+    def release(task_id):
+        real_release(task_id)
         abandoned.set()
 
     monkeypatch.setattr(tasks, "start_task", start)
-    monkeypatch.setattr(tasks, "abandon", abandon)
+    monkeypatch.setattr(tasks, "release_response", release)
     return reserved, abandoned
 
 

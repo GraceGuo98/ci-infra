@@ -122,14 +122,14 @@ def test_an_unreadable_configmap_is_not_mistaken_for_either_case(tmp_path):
 
 def test_a_recorded_key_problem_fails_the_deploy_after_every_cluster_change():
     """The exit comes after the prune, the IRSA revocation, the git-proxy restart and the
-    rollout checks: an earlier exit skipped the restart, and a re-run then read the new
+    before rollout checks: an earlier exit skipped the restart, and a re-run then read the new
     config as unchanged and never restarted git-proxy."""
     text = DEPLOY_SH.read_text()
     exit_at = text.index('if [[ -n "$GIT_PROXY_RESTART_FAILED$JWKS_FATAL" ]]; then\n  exit 1')
     assert text.index("# --- Prune objects") < exit_at
     assert text.index("# --- Revoke the sandbox's own AWS identity") < exit_at
     assert text.index("kubectl rollout restart deployment/git-proxy") < exit_at
-    assert text.rindex("kubectl rollout status") < exit_at < text.index('"[agent-sandbox] Deployed.')
+    assert exit_at < text.index("kubectl rollout status") < text.index('"[agent-sandbox] Deployed.')
 
 
 def test_the_git_proxy_restart_runs_before_anything_that_can_fail_the_deploy():
@@ -140,6 +140,33 @@ def test_the_git_proxy_restart_runs_before_anything_that_can_fail_the_deploy():
     assert text.index("| kubectl_apply_if_changed -f -") < restart
     assert restart < text.index("# --- Populate the OIDC signing keys")
     assert restart < text.index("kubectl rollout status")
+
+
+@pytest.mark.parametrize("problem", ["JWKS_FATAL", "GIT_PROXY_RESTART_FAILED", ""])
+def test_known_fatal_error_skips_long_rollout_watches(tmp_path, problem):
+    marker = tmp_path / "watches"
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$WATCH_LOG"\n')
+    kubectl.chmod(0o755)
+    text = DEPLOY_SH.read_text()
+    block = text[text.index("# A signing-key problem") : text.index('echo "[agent-sandbox] Deployed.')]
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "WATCH_LOG": str(marker),
+        "NAMESPACE": "ai-sandbox",
+        "JWKS_FATAL": "",
+        "GIT_PROXY_RESTART_FAILED": "",
+    }
+    if problem:
+        env[problem] = "known failure"
+    done = subprocess.run(["bash", "-euc", block], env=env, capture_output=True, text=True, timeout=5)
+    assert done.returncode == (1 if problem else 0)
+    if problem:
+        assert not marker.exists()
+        assert "known failure" in done.stderr
+    else:
+        assert len(marker.read_text().splitlines()) == 4
 
 
 def test_the_block_itself_never_exits(tmp_path):

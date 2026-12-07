@@ -24,8 +24,11 @@
 # completed tasks can release dispatcher slots before old sandboxes release quota.
 # WarmPool replicas add standby pods on top of the active task budget.
 #
+# A full old/new generation overlap is larger than these nominal surges. The checker
+# reports that separately (24 active task slots with two old and two new dispatchers);
+# repeated rollovers and GC backlog are not bounded by that single-generation model.
 # Run `just validate-agent-sandbox-quota` for all seven dimensions from the rendered
-# manifests. Only steady full load blocks by default; --require-scenario can enforce
+# manifests. Steady load plus a routine JWKS refresh blocks by default; --require-scenario can enforce
 # an explicitly chosen reserve policy. Do not silently increase quota to make it pass.
 #
 # Getting this wrong is nasty rather than loud: at 12 running tasks a deploy cannot

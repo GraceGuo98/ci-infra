@@ -672,16 +672,22 @@ lock, so a reservation either precedes the transition or is refused. `/readyz` b
 503, while `/healthz` remains 200 and reports the remaining slots. New `/run` requests
 receive 503 (capacity exhaustion during normal operation remains 429). Drain refusals
 close the connection without reading the remaining upload; streaming clients may see a
-socket error instead of the HTTP response. Status reads and already admitted synchronous
-and asynchronous tasks continue. A finished synchronous task keeps its slot until its
-response, including output files, has been sent or the client has disconnected.
+socket error instead of the HTTP response. Explicit drain refusals carry
+`code: dispatcher_draining`; the action retries only that unadmitted refusal and 429
+within its existing retry budget, never generic 503 or ambiguous disconnects.
+Already admitted synchronous and asynchronous execution continues. Both the worker
+and the HTTP response own the slot until each has finished or abandoned it, including
+an asynchronous 202/task-id receipt after the worker has already completed.
+Status reads continue only on the same live dispatcher: the Service may route to a
+different replica with no record, and draining removes the old replica from endpoints.
+There is no cross-replica or post-restart guarantee for asynchronous result retrieval.
 
 The application allows 2280 seconds from its first observed stop notification. This
 includes a 30-second minimum settle interval for endpoint removal, not an extra sleep
 after tasks finish. The budget covers the maximum 2100-second task deadline, input
 upload, file/API RPC and claim cleanup headroom, and sending the response. These are
 best-effort allowances: per-socket timeouts do not bound every slow peer or API call.
-A separate watchdog enforces the overall deadline, even if a lock or server close
+A standby watchdog starts before HTTP serving and enforces the overall deadline, even if a lock or server close
 blocks. It logs the last observed slot count and exits with status 1, without waiting
 for daemon request/task threads or Python cleanup. Successful draining exits 0.
 
@@ -689,13 +695,16 @@ The Pod has a 2340-second termination grace. Its `preStop` sends SIGTERM to Pyth
 **before** sleeping for 30 seconds; the application then stops admission while endpoints
 are being removed. The kubelet's later SIGTERM does not reset the deadline. The hook
 consumes the Pod grace; it does not extend it. `/healthz` keeps its existing semantics;
-no new liveness probe is introduced. A rollout may take a long time, so the Deployment
-progress deadline and `deploy.sh` dispatcher rollout wait are both 85 minutes, allowing
-two complete termination graces plus startup. The signing-key fallback requires two
+no new liveness probe is introduced. The Deployment progress deadline and the CLI
+rollout wait are both currently 85 minutes, but have different semantics: progress
+is not a total drain deadline, and `rollout status` does not wait for terminating old
+Pods. Neither is proof that old responses were delivered. A separate old-Pod UID/drain
+barrier is still required before dependent destructive operations. The signing-key fallback requires two
 hours of remaining validity. The workflow's existing 180-minute job and two-hour AWS
 session are unchanged; a slow overall deployment can still exhaust that session.
 
-Ordinary execution/cleanup exceptions record a failed result without leaking a slot;
+Ordinary execution exceptions record a failed result without leaking a slot;
+claim deletion errors are logged without replacing successful results or output files;
 a failed worker start abandons its reservation. Retention never prunes held responses.
 Normal claim deletion and the claim's existing `shutdownTime` remain in place. A forced
 exit cannot guarantee `finally` cleanup, result delivery or claim deletion: controller
@@ -704,8 +713,15 @@ not strengthen their guarantees. It introduces no task migration or durable resu
 Validate endpoint removal, long tasks, claim expiry and rollout timing on staging;
 local process tests cannot establish EKS, gVisor or ingress behavior.
 
+The first upgrade from an image without drain support cannot protect requests on the
+old Pods: pause submitters, confirm old requests are finished and asynchronous results
+collected, then upgrade. Validate draining on a subsequent rollout between supported
+versions. Uninstall, forced base-node updates, simultaneous proxy changes and the
+default full-deploy NodeClaim recycling are not lossless drain paths. They require a
+separate quiesce/dependency plan; `do-not-disrupt` alone is not a deployment barrier.
+
 Draining tasks still consume namespace quota while a new Ready replica can admit more
-work. The static quota check's default gate is steady state; use
+work. The static quota check's default gate includes steady load and one routine JWKS refresh; use
 `just validate-agent-sandbox-quota --require-scenario rollout-task-capacity` to enforce
 its conservative rollout scenario too. This change adds no global concurrency bound
 and does not enlarge ResourceQuota: a rollout can still encounter quota refusals.

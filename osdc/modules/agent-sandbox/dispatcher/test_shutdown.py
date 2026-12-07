@@ -130,7 +130,7 @@ def test_pruning_keeps_held_response(monkeypatch):
     assert tasks.status(tid, "owner") is None
 
 
-@pytest.mark.parametrize("site", ["execute", "cleanup", "screen"])
+@pytest.mark.parametrize("site", ["execute", "screen"])
 @pytest.mark.parametrize("hold", [True, False])
 def test_unexpected_failures_finish_the_slot(monkeypatch, site, hold):
     monkeypatch.setattr(tasks.kube, "create_claim", lambda *_: None)
@@ -139,9 +139,7 @@ def test_unexpected_failures_finish_the_slot(monkeypatch, site, hold):
     monkeypatch.setattr(tasks.kube, "delete_claim", lambda tid: deleted.append(tid))
     monkeypatch.setattr(tasks.sandboxd_files, "write_file", lambda *_: None)
     monkeypatch.setattr(tasks.sandboxd, "execute", fail)
-    if site == "cleanup":
-        monkeypatch.setattr(tasks.kube, "delete_claim", fail)
-    elif site == "screen":
+    if site == "screen":
         monkeypatch.setattr(tasks, "_run_to_completion", lambda *_: ({}, {}, []))
         monkeypatch.setattr(tasks.effects, "screen", fail)
     tid = tasks.start_task("owner")
@@ -170,7 +168,7 @@ def test_background_start_failure_abandons_reservation(monkeypatch, constructor)
         def start(self):
             fail()
 
-    monkeypatch.setattr(tasks.threading, "Thread", BrokenThread)
+    monkeypatch.setattr(tasks, "threading", SimpleNamespace(Thread=BrokenThread))
     tid = tasks.start_task("owner")
     box = [()]
     with pytest.raises(RuntimeError):
@@ -184,6 +182,14 @@ def test_background_start_failure_abandons_reservation(monkeypatch, constructor)
 def http_server(monkeypatch):
     monkeypatch.setattr(http_api.Handler, "_grant_for", lambda *_: test_dispatcher.a_grant())
     server = http_api.HTTPServerV6(("::1", 0), http_api.Handler)
+    server.response_released = threading.Event()
+    original = tasks.release_response
+
+    def release(tid):
+        original(tid)
+        server.response_released.set()
+
+    monkeypatch.setattr(tasks, "release_response", release)
     worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     worker.start()
     yield server
@@ -222,6 +228,7 @@ def test_http_atomic_check_after_parsing(http_server, monkeypatch):
     status, body, headers = request(http_server.server_port, "/run", b"{}")
     assert status == 503
     assert b"draining" in body
+    assert json.loads(body)["code"] == "dispatcher_draining"
     assert headers["Connection"] == "close"
     assert tasks.slots_in_use() == 0
 
@@ -235,11 +242,12 @@ def test_http_id_failure_and_worker_failure(http_server, monkeypatch):
     original = http_api.Handler._grant_for
 
     def grant(*args):
-        monkeypatch.setattr(tasks.threading.Thread, "start", fail)
+        monkeypatch.setattr(tasks, "threading", SimpleNamespace(Thread=lambda **_: SimpleNamespace(start=fail)))
         return original(*args)
 
     monkeypatch.setattr(http_api.Handler, "_grant_for", grant)
     assert request(http_server.server_port, "/run", b'{"wait": false}')[0] == 503
+    assert http_server.response_released.wait(2)
     assert tasks.slots_in_use() == 0
 
 
@@ -247,15 +255,26 @@ def test_drain_refuses_without_reading_declared_body(http_server):
     tasks.begin_draining()
     with socket.create_connection(("::1", http_server.server_port), timeout=2) as conn:
         conn.sendall(b"POST /run HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999999\r\n\r\n")
-        response = conn.recv(4096)
-    assert b"503" in response
-    assert b"Connection: close" in response
+        response = http.client.HTTPResponse(conn)
+        response.begin()
+        assert response.status == 503
+        assert response.getheader("Connection") == "close"
+        response.read()
 
 
 def test_unexpected_upload_failure_abandons_slot(http_server, monkeypatch):
+    released = threading.Event()
+    original = tasks.release_response
+
+    def release(tid):
+        original(tid)
+        released.set()
+
+    monkeypatch.setattr(tasks, "release_response", release)
     monkeypatch.setattr(http_api.Handler, "_read_inputs", fail)
     body = b'--x\r\nContent-Disposition: form-data; name="request"\r\n\r\n{}\r\n--x--\r\n'
     assert request(http_server.server_port, "/run", body, {"Content-Type": "multipart/form-data; boundary=x"})[0] == 503
+    assert released.wait(2)
     assert tasks.slots_in_use() == 0
 
 
@@ -266,6 +285,8 @@ def test_coordinator_waits_for_running_and_held_slots(monkeypatch, held):
     if held:
         tasks._finish(tid, {}, hold=True)
     observed, complete = threading.Event(), threading.Event()
+    expired = threading.Event()
+    monkeypatch.setattr(entrypoint, "_force_exit", lambda *_: expired.set())
     original = tasks.slots_in_use
 
     def count():
@@ -281,17 +302,20 @@ def test_coordinator_waits_for_running_and_held_slots(monkeypatch, held):
 
     thread = threading.Thread(target=coordinate, daemon=True)
     thread.start()
-    assert observed.wait(2)
-    assert not complete.is_set()
-    if held:
+    try:
+        assert observed.wait(2)
+        assert not complete.is_set()
+    finally:
         tasks.release(tid)
-    else:
         tasks.abandon(tid)
     assert complete.wait(2)
     thread.join(2)
+    assert not expired.is_set()
 
 
-@pytest.mark.parametrize(("timeout", "settle"), [("0", "0"), ("nan", "0"), ("3", "inf"), ("3", "-1"), ("3", "3")])
+@pytest.mark.parametrize(
+    ("timeout", "settle"), [("0", "0"), ("nan", "0"), ("3", "inf"), ("3", "-1"), ("3", "3"), ("1e300", "0")]
+)
 def test_invalid_drain_configuration(monkeypatch, timeout, settle):
     monkeypatch.setenv("DRAIN_TIMEOUT_SECONDS", timeout)
     monkeypatch.setenv("DRAIN_SETTLE_SECONDS", settle)
@@ -335,7 +359,7 @@ def test_force_exit_is_nonblocking_and_does_not_take_task_lock(monkeypatch):
         entrypoint._force_exit(None)
 
 
-@pytest.mark.parametrize("outcome", ["success", "dead-server", "busy-timeout", "close-timeout", "watchdog-timeout"])
+@pytest.mark.parametrize("outcome", ["success", "dead-server", "busy-timeout", "close-timeout"])
 def test_coordinator_deadline_includes_close_and_watchdog(monkeypatch, outcome):
     """Deterministic clock exercises hard-exit branches without exiting pytest.
 
@@ -349,8 +373,7 @@ def test_coordinator_deadline_includes_close_and_watchdog(monkeypatch, outcome):
             self.target = target
 
         def start(self):
-            if self.target.__name__ == "watchdog":
-                self.target()
+            pass
 
         def is_alive(self):
             return outcome != "dead-server"
@@ -358,12 +381,14 @@ def test_coordinator_deadline_includes_close_and_watchdog(monkeypatch, outcome):
         def join(self, _timeout):
             pass
 
-    class Event:
-        def wait(self, timeout):
-            assert timeout == 1
-            return outcome != "watchdog-timeout"
+    class Watchdog:
+        deadline = None
+        remaining = None
 
-        def set(self):
+        def arm(self, deadline):
+            self.deadline = deadline
+
+        def close(self):
             closed.append("finished")
 
     def close():
@@ -380,7 +405,8 @@ def test_coordinator_deadline_includes_close_and_watchdog(monkeypatch, outcome):
     def hard_exit(_remaining):
         raise SystemExit(1)
 
-    monkeypatch.setattr(entrypoint, "threading", SimpleNamespace(Thread=Thread, Event=Event))
+    monkeypatch.setattr(entrypoint, "threading", SimpleNamespace(Thread=Thread))
+    monkeypatch.setattr(entrypoint, "_Watchdog", Watchdog)
     monkeypatch.setattr(entrypoint, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
     monkeypatch.setattr(entrypoint, "_force_exit", hard_exit)
     monkeypatch.setattr(tasks, "slots_in_use", count)
@@ -392,11 +418,11 @@ def test_coordinator_deadline_includes_close_and_watchdog(monkeypatch, outcome):
     elif outcome == "dead-server":
         with pytest.raises(RuntimeError, match="stopped unexpectedly"):
             entrypoint._serve(server, lambda: False, 1, 0)
-        assert closed == ["closed"]
+        assert closed == ["closed", "finished"]
     else:
         with pytest.raises(SystemExit, match="1"):
             entrypoint._serve(server, lambda: True, 1, 0)
-        assert "finished" not in closed
+        assert closed == ["closed", "finished"]
 
 
 # Executed in an independent Python process: no mock of admission, execution lifecycle,
@@ -429,7 +455,8 @@ def server(*args):
     httpd = original_server(*args)
     if os.environ.get("BLOCK_CLOSE"):
         httpd.server_close = lambda: gate("close")
-    (root / "port").write_text(str(httpd.server_port))
+    (root / "port.tmp").write_text(str(httpd.server_port))
+    (root / "port.tmp").replace(root / "port")
     return httpd
 http_api.HTTPServerV6 = server
 if os.environ.get("HOLD_RESPONSE"):
@@ -438,6 +465,18 @@ if os.environ.get("HOLD_RESPONSE"):
         gate("response")
         original_respond(self, *args)
     http_api.Handler._respond = respond
+if os.environ.get("HOLD_ACK"):
+    original_release = tasks.release
+    def release(task_id):
+        original_release(task_id)
+        (root / "worker.released").touch()
+    tasks.release = release
+    original_send = http_api.Handler._send
+    def send(self, code, payload):
+        if code == 202:
+            gate("ack")
+        original_send(self, code, payload)
+    http_api.Handler._send = send
 runpy.run_path(str(Path(sys.argv[1]) / "__main__.py"), run_name="__main__")
 """
 
@@ -454,7 +493,7 @@ def wait_until(predicate, process, seconds=5):
 def process_factory(tmp_path):
     processes = []
 
-    def start(timeout=3, hold_response=False, block=""):
+    def start(timeout=3, hold_response=False, block="", hold_ack=False):
         root = tmp_path / str(len(processes))
         root.mkdir()
         log = (root / "process.log").open("w+")
@@ -467,6 +506,9 @@ def process_factory(tmp_path):
             env.pop(name, None)
         if block:
             env[block] = "1"
+        env.pop("HOLD_ACK", None)
+        if hold_ack:
+            env["HOLD_ACK"] = "1"
         proc = subprocess.Popen(
             [sys.executable, "-u", "-c", BOOTSTRAP, str(MODULE / "dispatcher"), str(root)],
             env=env,
@@ -597,3 +639,162 @@ def test_production_shutdown_budgets_and_probes(rendered, monkeypatch):
     assert pod["terminationGracePeriodSeconds"] >= drain + settle + 30
     assert deployment["progressDeadlineSeconds"] >= 2 * pod["terminationGracePeriodSeconds"] + 300
     assert "--timeout=85m" in (MODULE / "deploy.sh").read_text()
+
+
+@pytest.mark.parametrize("response_first", [False, True])
+def test_response_and_worker_have_independent_ownership(response_first, monkeypatch):
+    tid = tasks.start_task("owner", response_pending=True)
+    tasks._finish(tid, {}, hold=True)
+    monkeypatch.setattr(tasks, "RESULT_RETENTION_S", -1)
+    if response_first:
+        tasks.release_response(tid)
+    else:
+        tasks.release(tid)
+    tasks.start_task("other")  # neither kind of ownership may be pruned
+    assert tasks.status(tid, "owner")["state"] == "done"
+    assert tasks.slots_in_use() == 2
+    if response_first:
+        tasks.release(tid)
+    else:
+        tasks.release_response(tid)
+    assert tasks.slots_in_use() == 1
+    tasks.release_response("absent")
+
+
+def test_abandon_preserves_pending_refusal_response():
+    tid = tasks.start_task("owner", response_pending=True)
+    tasks.abandon(tid)
+    assert tasks.status(tid, "owner") is None
+    assert tasks.slots_in_use() == 1
+    tasks.release_response(tid)
+    assert tasks.slots_in_use() == 0
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_audit_log_failure_abandons_pre_worker_slot(http_server, monkeypatch, wait):
+    import builtins
+
+    def log(message):
+        if "granted to" in message:
+            raise OSError("log sink failed")
+        builtins.print(message)
+
+    monkeypatch.setattr(http_api, "print", log, raising=False)
+    with pytest.raises(http.client.RemoteDisconnected):
+        request(http_server.server_port, "/run", json.dumps({"wait": wait}).encode())
+    assert http_server.response_released.wait(2)
+    assert tasks.slots_in_use() == 0
+
+
+def test_watchdog_start_failure_precedes_serving(monkeypatch):
+    closed = []
+
+    class Thread:
+        def __init__(self, **_):
+            pass
+
+        def start(self):
+            fail()
+
+    monkeypatch.setattr(entrypoint, "threading", SimpleNamespace(Thread=Thread, Event=threading.Event))
+    server = SimpleNamespace(server_close=lambda: closed.append(True))
+    with pytest.raises(RuntimeError, match="sensitive"):
+        entrypoint._serve(server, lambda: False, 3, 0)
+    assert closed == [True]
+    assert not tasks.is_draining()
+
+
+def test_standby_watchdog_can_close_without_arming():
+    watchdog = entrypoint._Watchdog()
+    watchdog.close()
+    watchdog._thread.join(2)
+    assert not watchdog._thread.is_alive()
+
+
+def test_watchdog_uses_existing_absolute_deadline(monkeypatch):
+    watchdog = object.__new__(entrypoint._Watchdog)
+    watchdog.deadline = 2
+    watchdog.remaining = 7
+    watchdog._armed = threading.Event()
+    watchdog._armed.set()
+    watchdog._finished = SimpleNamespace(wait=lambda timeout: False)
+    observed = []
+    monkeypatch.setattr(entrypoint, "_force_exit", observed.append)
+    watchdog._watch()
+    assert observed == [7]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_main_restores_previous_signal_handler(monkeypatch, failure):
+    original = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(http_api, "manifests", fail if failure else dict)
+    monkeypatch.setattr(http_api, "HTTPServerV6", lambda *_: SimpleNamespace(server_port=1234))
+    monkeypatch.setattr(entrypoint, "_serve", lambda *_: None)
+    if failure:
+        with pytest.raises(RuntimeError, match="sensitive"):
+            entrypoint.main()
+    else:
+        entrypoint.main()
+    assert signal.getsignal(signal.SIGTERM) is original
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_real_sigterm_waits_for_async_ack_after_worker_done(process_factory, disconnect):
+    proc, root, port = process_factory(hold_ack=True)
+    conn = http.client.HTTPConnection("::1", port, timeout=3)
+    conn.request("POST", "/run", b'{"wait":false}')
+    wait_until(lambda: (root / "ack.entered").exists() and (root / "rpc.entered").exists(), proc)
+    proc.send_signal(signal.SIGTERM)
+    wait_until(lambda: request(port, "/readyz")[0] == 503, proc)
+    (root / "rpc.release").touch()
+    wait_until(lambda: (root / "worker.released").exists(), proc)
+    # Cross the settle interval while HTTP still owns the slot: the old implementation
+    # exited 0 here without ever delivering the 202/task id.
+    time.sleep(0.2)
+    assert proc.poll() is None
+    assert json.loads(request(port, "/healthz")[1])["in_flight"] == 1
+    if disconnect:
+        conn.close()
+    (root / "ack.release").touch()
+    if not disconnect:
+        response = conn.getresponse()
+        assert response.status == 202
+        assert json.loads(response.read())["task_id"]
+        conn.close()
+    assert proc.wait(timeout=3) == 0
+
+
+@pytest.mark.parametrize("error", [http.client.IncompleteRead(b"partial"), RuntimeError("cleanup")])
+@pytest.mark.parametrize("broken_log", [False, True])
+def test_successful_result_survives_claim_cleanup_failure(monkeypatch, error, broken_log):
+    deleted = []
+    monkeypatch.setattr(tasks.kube, "create_claim", lambda *_: None)
+    monkeypatch.setattr(tasks.kube, "claim_state", lambda *_: ("ready", "::1"))
+    monkeypatch.setattr(
+        tasks.sandboxd,
+        "execute",
+        lambda *_, **__: tasks.sandboxd.Execution(0, b'{"report":"ok"}', b"", False, False, False),
+    )
+    file = tasks.outputs.OutputFile("result.txt", b"hello", "digest")
+    monkeypatch.setattr(tasks.outputs, "collect", lambda *_: ([file], ""))
+
+    def delete(*args, **kwargs):
+        deleted.append(args)
+        raise error
+
+    monkeypatch.setattr(tasks.kube, "api_request", delete)
+    if broken_log:
+
+        def log(*_):
+            raise OSError("log sink failed")
+
+        monkeypatch.setattr(tasks.kube, "print", log, raising=False)
+    tid = tasks.start_task("owner")
+    envelope, files = tasks.run_and_record(tid, test_dispatcher.a_grant(), hold=True)
+    assert deleted
+    assert envelope["result"]["report"] == "ok"
+    assert envelope["errors"] == {}
+    assert files == [file]
+    assert tasks.slots_in_use() == 1
+    tasks.release(tid)
+    assert tasks.slots_in_use() == 0

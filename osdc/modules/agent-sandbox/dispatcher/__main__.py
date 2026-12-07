@@ -45,8 +45,8 @@ def _timeouts() -> tuple[float, float]:
     """The settle interval is inside, rather than added to, the overall drain budget."""
     timeout = float(os.environ.get("DRAIN_TIMEOUT_SECONDS", "2280"))
     settle = float(os.environ.get("DRAIN_SETTLE_SECONDS", "30"))
-    if not math.isfinite(timeout) or not math.isfinite(settle) or not 0 <= settle < timeout:
-        raise ValueError("require finite 0 <= DRAIN_SETTLE_SECONDS < DRAIN_TIMEOUT_SECONDS")
+    if not math.isfinite(timeout) or not math.isfinite(settle) or not 0 <= settle < timeout <= threading.TIMEOUT_MAX:
+        raise ValueError("require finite 0 <= DRAIN_SETTLE_SECONDS < DRAIN_TIMEOUT_SECONDS <= threading.TIMEOUT_MAX")
     return timeout, settle
 
 
@@ -67,6 +67,31 @@ def _force_exit(remaining: int | None) -> None:
     os._exit(1)
 
 
+class _Watchdog:
+    """Start before serving, arm once outside the signal handler, cancel on close."""
+
+    def __init__(self):
+        self.deadline = None
+        self.remaining = None
+        self._armed = threading.Event()
+        self._finished = threading.Event()
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    def arm(self, deadline: float) -> None:
+        self.deadline = deadline
+        self._armed.set()
+
+    def _watch(self) -> None:
+        self._armed.wait()
+        if self.deadline is not None and not self._finished.wait(max(0, self.deadline - time.monotonic())):
+            _force_exit(self.remaining)
+
+    def close(self) -> None:
+        self._finished.set()
+        self._armed.set()  # startup failed before arm(): wake the standby thread too
+
+
 def _serve(server, requested, timeout: float, settle: float) -> None:
     """Serve until notified, then drain running AND held slots under one deadline.
 
@@ -75,42 +100,52 @@ def _serve(server, requested, timeout: float, settle: float) -> None:
     A separate watchdog stays armed through shutdown/server_close, including waits on
     locks. Repeated notifications never create another deadline.
     """
+    try:
+        watchdog = _Watchdog()
+    except Exception:
+        server.server_close()
+        raise  # fail before serving or admitting any task
+    completed = False
+    try:
+        _coordinate(server, requested, timeout, settle, watchdog)
+        completed = True
+    finally:
+        try:
+            server.server_close()
+            if watchdog.deadline is not None and time.monotonic() >= watchdog.deadline:
+                _force_exit(watchdog.remaining)
+            if completed:
+                print("[sandbox-dispatcher] drain complete", flush=True)
+        finally:
+            watchdog.close()
+
+
+def _coordinate(server, requested, timeout: float, settle: float, watchdog: _Watchdog) -> None:
     serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL_S}, daemon=True)
     serving.start()
     while not requested():
         if not serving.is_alive():
-            server.server_close()
             raise RuntimeError("HTTP serving thread stopped unexpectedly")
         time.sleep(POLL_S)
 
     started = time.monotonic()
     deadline = started + timeout
-    finished = threading.Event()
-    observed = [None]
-
-    def watchdog() -> None:
-        if not finished.wait(max(0, deadline - time.monotonic())):
-            _force_exit(observed[0])
-
-    threading.Thread(target=watchdog, daemon=True).start()
+    watchdog.arm(deadline)
     tasks.begin_draining()
     print(f"[sandbox-dispatcher] draining; deadline in {timeout:g}s", flush=True)
     while True:
-        observed[0] = tasks.slots_in_use()
+        watchdog.remaining = tasks.slots_in_use()
         now = time.monotonic()
         if now >= deadline:
-            _force_exit(observed[0])
-        if observed[0] == 0 and now - started >= settle:
+            _force_exit(watchdog.remaining)
+        if watchdog.remaining == 0 and now - started >= settle:
             break
         time.sleep(min(POLL_S, deadline - now))
     server.shutdown()
-    server.server_close()
     serving.join(max(0, deadline - time.monotonic()))
     # The watchdog still covers the close/join path, including a late deadline race.
     if time.monotonic() >= deadline:
-        _force_exit(observed[0])
-    print("[sandbox-dispatcher] drain complete", flush=True)
-    finished.set()
+        _force_exit(watchdog.remaining)
 
 
 def main() -> None:
@@ -123,14 +158,17 @@ def main() -> None:
         nonlocal stopping
         stopping = True
 
-    signal.signal(signal.SIGTERM, request_stop)
-    loaded = http_api.manifests()
-    server = http_api.HTTPServerV6(("::", PORT), http_api.Handler)
-    print(
-        f"[sandbox-dispatcher] listening on [::]:{server.server_port}, namespace={kube.NAMESPACE}, manifests={sorted(loaded)}",
-        flush=True,
-    )
-    _serve(server, lambda: stopping, timeout, settle)
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        loaded = http_api.manifests()
+        server = http_api.HTTPServerV6(("::", PORT), http_api.Handler)
+        print(
+            f"[sandbox-dispatcher] listening on [::]:{server.server_port}, namespace={kube.NAMESPACE}, manifests={sorted(loaded)}",
+            flush=True,
+        )
+        _serve(server, lambda: stopping, timeout, settle)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

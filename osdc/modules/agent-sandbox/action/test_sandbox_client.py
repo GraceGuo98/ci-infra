@@ -222,6 +222,27 @@ def test_429_is_retried_then_succeeds(fake, tmp_path, monkeypatch):
     assert [r[0] for r in fake["requests"]].count("token") == 2, "a fresh token per attempt"
 
 
+def test_explicit_unadmitted_drain_refusal_is_retried(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_client.time, "sleep", lambda _: None)
+    fake["run"] = [(503, {"error": "draining", "code": "dispatcher_draining"}), (200, envelope())]
+    assert run(env_for(fake, tmp_path)) == 0
+    assert [r[0] for r in fake["requests"]].count("run") == 2
+    assert [r[0] for r in fake["requests"]].count("token") == 2
+
+
+@pytest.mark.parametrize("payload", [{"error": "unavailable"}, {"code": "worker_failed"}])
+def test_generic_503_is_not_retried(fake, tmp_path, payload):
+    fake["run"] = [(503, payload), (200, envelope())]
+    assert run(env_for(fake, tmp_path)) == 1
+    assert [r[0] for r in fake["requests"]].count("run") == 1
+
+
+def test_drain_refusal_uses_existing_retry_budget(fake, tmp_path):
+    fake["run"] = [(503, {"code": "dispatcher_draining"})]
+    assert run(env_for(fake, tmp_path, max_wait="0")) == 1
+    assert [r[0] for r in fake["requests"]].count("run") == 1
+
+
 def test_429_gives_up_when_the_budget_is_spent(fake, tmp_path, capsys):
     fake["run"] = [(429, {"error": "at capacity"})]
     assert run(env_for(fake, tmp_path, max_wait="0")) == 1
