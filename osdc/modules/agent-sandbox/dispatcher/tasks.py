@@ -85,7 +85,6 @@ def is_draining() -> bool:
         return _DRAINING
 
 
-@sandboxd.task_token()
 def _run_to_completion(
     task_id: str, grant, inputs: tuple[InputFile, ...] = ()
 ) -> tuple[dict, dict, list[outputs.OutputFile]]:

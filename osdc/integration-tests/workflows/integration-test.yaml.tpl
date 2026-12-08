@@ -1020,7 +1020,7 @@ jobs:
       # path, since OSDC cannot run a relative `uses: ./...` action.
       - name: Run a task through the agent-sandbox action
         id: sandbox-action
-        uses: {{SANDBOX_ACTION}}
+        uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@main
         with:
           manifest: osdc-integration-test
           repo: pytorch/pytorch
@@ -1056,7 +1056,7 @@ jobs:
       # --json-schema checks that structured output comes back too.
       - name: Run Claude Code through the sandbox (claude-code harness)
         id: claude-code
-        uses: {{SANDBOX_ACTION}}
+        uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@main
         with:
           manifest: osdc-integration-test-claude-code
           repo: pytorch/pytorch
@@ -1125,7 +1125,7 @@ jobs:
           echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
       - name: Send an input file to Claude Code in the sandbox
         id: claude-input
-        uses: {{SANDBOX_ACTION}}
+        uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@main
         with:
           manifest: osdc-integration-test-claude-code
           repo: pytorch/pytorch

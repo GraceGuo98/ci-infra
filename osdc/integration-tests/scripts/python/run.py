@@ -25,8 +25,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "python"))
 # Add arc-runners module scripts for the shared org-key derivation (multi-org targeting).
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "modules" / "arc-runners" / "scripts" / "python"))
-from fleet_naming import derive_release_runner_group
-from generate_runners import org_key_of
+from fleet_naming import derive_release_runner_group  # noqa: E402
+from generate_runners import org_key_of  # noqa: E402
 from resolve_pytorch_image import resolve_ci_docker_hash
 
 log = logging.getLogger("osdc-integration-test")
@@ -263,7 +263,7 @@ def gh_api(endpoint: str, method: str = "GET", **kwargs) -> dict | list | None:
 
 def format_duration(seconds: float) -> str:
     """Format seconds into human-readable duration."""
-    total = round(seconds)
+    total = int(round(seconds))
     if total < 60:
         return f"{total}s"
     return f"{total // 60}m{total % 60:02d}s"
@@ -288,10 +288,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dry-run", action="store_true", help="Generate workflows but don't push/PR")
     parser.add_argument(
-        "--sandbox-action-ref",
-        help="Explicitly trusted owner/repo/osdc/modules/agent-sandbox/action@<40-character-SHA> for candidate validation",
-    )
-    parser.add_argument(
         "--keep-pr", action="store_true", help="Don't close PR after test (useful for debugging failures)"
     )
     parser.add_argument("--force", action="store_true", help="Skip interactive prompts (e.g. staging pool clear)")
@@ -307,17 +303,7 @@ def parse_args() -> argparse.Namespace:
         help="Target GitHub org key from arc-runners.additional_orgs (e.g. 'meta-pytorch'). "
         "Defaults to the cluster's primary org (the pytorch/pytorch-canary path).",
     )
-    parser.add_argument(
-        "--validate-only", action="store_true", help="Validate CLI arguments without external operations"
-    )
-    args = parser.parse_args()
-    from phases import validate_sandbox_action_ref
-
-    try:
-        validate_sandbox_action_ref(args.sandbox_action_ref)
-    except ValueError as exc:
-        parser.error(str(exc))
-    return args
+    return parser.parse_args()
 
 
 def main():
@@ -336,8 +322,6 @@ def main():
     )
 
     args = parse_args()
-    if args.validate_only is True:
-        return 0
 
     logging.basicConfig(
         level=logging.INFO,
@@ -425,7 +409,6 @@ def main():
             ecr_pull_sha=ecr_pull_sha,
             region=region,
             network_policy=resolve(cfg, "vpc_cni.enable_network_policy", False) is True,
-            **({"sandbox_action_ref": args.sandbox_action_ref} if getattr(args, "sandbox_action_ref", None) else {}),
         )
         pr_created_at = datetime.now(tz=UTC)
         pr_number = prepare_pr(

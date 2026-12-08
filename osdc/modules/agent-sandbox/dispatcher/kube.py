@@ -19,7 +19,6 @@ import datetime
 import functools
 import json
 import os
-import secrets
 import ssl
 import urllib.error
 import urllib.request
@@ -226,33 +225,7 @@ def claim_manifest(task_id: str, now: datetime.datetime | None = None, deadline_
 
 
 def create_claim(task_id: str, deadline_s: int = TASK_DEADLINE_S) -> None:
-    # A request can persist at the API server even when its response is lost.
-    # Mark this attempt before POST; a subsequent GET may clean up only that exact
-    # ownership nonce, with UID preconditions protecting against replacement.
-    claim = claim_manifest(task_id, deadline_s=deadline_s)
-    nonce = secrets.token_hex(16)
-    claim["metadata"]["annotations"] = {"osdc.io/create-attempt": nonce}
-    try:
-        api_request("POST", CLAIMS_PATH, body=claim)
-    except Exception:
-        _reconcile_failed_create(task_id, nonce)
-        raise
-
-
-def _reconcile_failed_create(task_id: str, nonce: str) -> None:
-    """One bounded GET/DELETE attempt. Ambiguity leaves shutdownTime as backstop.
-
-    GET can race a POST still completing; never retry indefinitely or delete an
-    unrelated object. Each API request has the existing finite transport timeout.
-    """
-    path = f"{CLAIMS_PATH}/sandbox-task-{task_id}"
-    try:
-        metadata = api_request("GET", path).get("metadata") or {}
-        uid = metadata.get("uid")
-        if uid and (metadata.get("annotations") or {}).get("osdc.io/create-attempt") == nonce:
-            api_request("DELETE", path, body={"propagationPolicy": "Background", "preconditions": {"uid": uid}})
-    except Exception:
-        diagnostics.emit(f"[sandbox-dispatcher] uncertain claim sandbox-task-{task_id}; shutdownTime is the backstop")
+    api_request("POST", CLAIMS_PATH, body=claim_manifest(task_id, deadline_s=deadline_s))
 
 
 def claim_state(task_id: str) -> tuple[str, str]:
@@ -281,8 +254,7 @@ def delete_claim(task_id: str) -> None:
     try:
         api_request("DELETE", f"{CLAIMS_PATH}/sandbox-task-{task_id}", body={"propagationPolicy": "Background"})
     except Exception as exc:
-        # A failed/truncated DELETE response must not replace a successful run and its
-        # output files. Cleanup is best effort; do not leak exception text/credentials.
+        # Cleanup failure must not replace a completed task's result or output files.
         diagnostics.emit(
             f"[sandbox-dispatcher] delete sandbox-task-{task_id} failed "
             f"(shutdownTime will collect it): {type(exc).__name__}"

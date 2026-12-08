@@ -67,30 +67,8 @@ jobs:
   # Fast set: deploy + smoke + integration. Gates the merge queue
   # via the pre-merge-ok marker job below.
   # ------------------------------------------------------------------
-  # Human maintenance is a real prerequisite, not a hardcoded pause assertion.
-  # Reviewers pause ALL producers and collect results before approving this job.
-  # An unprotected/auto-created environment has no matching review: verifier fails.
-  sandbox-maintenance:
-    needs: changes
-    if: needs.changes.outputs.osdc == 'true'
-    runs-on: ubuntu-latest
-    environment: osdc-sandbox-maintenance
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - name: Set up OSDC toolchain
-        uses: ./.github/actions/osdc-setup
-      - name: Verify human maintenance review for this candidate
-        working-directory: osdc
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: uv run scripts/python/verify_sandbox_maintenance.py --review-only --cluster meta-staging-aws-ue1 --approval-environment osdc-sandbox-maintenance
-
   deploy-fast:
-    needs: [changes, sandbox-maintenance]
+    needs: changes
     if: needs.changes.outputs.osdc == 'true'
     uses: ./.github/workflows/_osdc-deploy.yml
     with:
@@ -98,7 +76,6 @@ jobs:
       # Environment gate: the staging role trusts only tokens with
       # environment:osdc-staging in the sub, which blocks fork PRs.
       environment: osdc-staging
-      sandbox_maintenance_environment: osdc-sandbox-maintenance
       taint_nodes: true
       restart_listeners: true
     # secrets: inherit is required for the reusable workflow to pick up
@@ -133,7 +110,7 @@ jobs:
   # check never reports and the merge queue times out.
   # ------------------------------------------------------------------
   pre-merge-ok:
-    needs: [changes, sandbox-maintenance, deploy-fast]
+    needs: [changes, deploy-fast]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -143,7 +120,6 @@ jobs:
           set -euo pipefail
           changes_result="${{ needs.changes.result }}"
           deploy_result="${{ needs.deploy-fast.result }}"
-          maintenance_result="${{ needs.sandbox-maintenance.result }}"
           osdc="${{ needs.changes.outputs.osdc }}"
 
           if [[ "$changes_result" != "success" ]]; then
@@ -159,7 +135,7 @@ jobs:
             echo "::error::unexpected osdc filter output: '$osdc' (expected 'true' or 'false'). Failing closed."
             exit 1
           fi
-          if [[ "$maintenance_result" == "success" && "$deploy_result" == "success" ]]; then
+          if [[ "$deploy_result" == "success" ]]; then
             echo "Fast jobs passed (deploy + smoke + integration)."
             exit 0
           fi

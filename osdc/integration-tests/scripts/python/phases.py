@@ -331,14 +331,6 @@ def resource_placeholders(upstream_dir: Path, cluster_modules: list[str]) -> dic
     return placeholders
 
 
-def validate_sandbox_action_ref(value: str | None) -> None:
-    """Validate before any network call, stale-PR cleanup or staging mutation."""
-    if value is not None and not re.fullmatch(
-        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/osdc/modules/agent-sandbox/action@[a-f0-9]{40}", value
-    ):
-        raise ValueError("candidate sandbox action must name an explicitly trusted repository and immutable commit SHA")
-
-
 def generate_workflow(
     upstream_dir: Path,
     prefix: str,
@@ -351,14 +343,10 @@ def generate_workflow(
     ecr_pull_sha: str = "",
     region: str = "",
     network_policy: bool = False,
-    sandbox_action_ref: str | None = None,
 ) -> str:
     """Generate the integration test workflow from template."""
     template_path = upstream_dir / "integration-tests" / "workflows" / "integration-test.yaml.tpl"
     content = template_path.read_text()
-    action = sandbox_action_ref or "pytorch/ci-infra/osdc/modules/agent-sandbox/action@main"
-    validate_sandbox_action_ref(sandbox_action_ref)
-    content = content.replace("{{SANDBOX_ACTION}}", action)
 
     content = content.replace("{{PREFIX}}", prefix)
     content = content.replace("{{RUNNER_GROUP}}", runner_group)

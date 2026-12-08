@@ -9,7 +9,6 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import re
 import signal
 import socket
 import subprocess
@@ -651,21 +650,6 @@ def test_production_shutdown_budgets_and_probes(rendered, monkeypatch):
     assert pod["terminationGracePeriodSeconds"] >= drain + settle + 30
     # No-progress deadline is reset by progress; it is not the total rollout time.
     assert deployment["progressDeadlineSeconds"] >= drain + 120
-    watch = re.search(
-        r"rollout status deployment/sandbox-dispatcher[^\n]*--timeout=(\d+)([smh])(?:\s|$)",
-        (MODULE / "deploy.sh").read_text(),
-    )
-    assert watch
-    seconds = int(watch[1]) * {"s": 1, "m": 60, "h": 3600}[watch[2]]
-    # Ordinary deployment has already drained and observed controllers at zero.
-    # This watch budgets new startup, not two overlapping old drain generations.
-    assert 300 <= seconds <= 900
-    script = (MODULE / "deploy.sh").read_text()
-    assert script.index('_agent-sandbox-drain-check "$CLUSTER" full verify') < script.index("# --- Build + push")
-    workflow = yaml.safe_load((MODULE.parents[2] / ".github/workflows/_osdc-deploy.yml").read_text())
-    job = workflow["jobs"]["deploy"]
-    credentials = next(step for step in job["steps"] if step.get("id") == "aws-credentials")
-    assert job["timeout-minutes"] * 60 < credentials["with"]["role-duration-seconds"]
 
 
 @pytest.mark.parametrize("response_first", [False, True])

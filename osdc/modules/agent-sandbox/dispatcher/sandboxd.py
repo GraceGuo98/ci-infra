@@ -22,8 +22,6 @@ whose digest the task pod was started with, and only the dispatcher can reach :9
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -147,33 +145,6 @@ def decode_response(buf: bytes) -> Execution:
     )
 
 
-_TOKEN_SCOPE = ContextVar("sandboxd_token_scope", default=None)
-
-
-@contextmanager
-def task_token():
-    """One credential snapshot for upload, execute and output collection.
-
-    Lazy loading keeps mocks/execution paths which need no RPC independent of a
-    Secret mount. The scope is private to the worker and always cleared for reuse.
-    Rotation still requires maintenance: new tasks cannot use old warm-pool digests.
-    """
-    scope = _TOKEN_SCOPE.set([])
-    try:
-        yield
-    finally:
-        _TOKEN_SCOPE.reset(scope)
-
-
-def read_token() -> str:
-    scope = _TOKEN_SCOPE.get()
-    if scope is None:
-        return TOKEN_PATH.read_text().strip()
-    if not scope:
-        scope.append(TOKEN_PATH.read_text().strip())
-    return scope[0]
-
-
 def execute(
     pod_ip: str,
     *,
@@ -191,7 +162,7 @@ def execute(
     listener accepting; the RPC timeout bounds that wait together with the run.
     """
     target = f"[{pod_ip}]:{PORT}" if ":" in pod_ip else f"{pod_ip}:{PORT}"
-    token = read_token()
+    token = TOKEN_PATH.read_text().strip()
     try:
         request = encode_request(command, env, cwd, time_limit_s, stdout_limit, stderr_limit)
     except UnicodeEncodeError as exc:  # a lone surrogate, which JSON input can carry

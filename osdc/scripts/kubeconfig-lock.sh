@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
-# Lock the canonical file AWS will update, independent of TMPDIR and aliases.
+# Wrapper around `aws eks update-kubeconfig` that serializes concurrent calls
+# using a directory-based mutex (mkdir is atomic on local POSIX filesystems).
+# Usage: kubeconfig-lock.sh [aws eks update-kubeconfig args...]
 set -euo pipefail
-CONFIG_PATH="${KUBECONFIG:-}"
-CONFIG_PATH="${CONFIG_PATH%%:*}"
-CONFIG_PATH="${CONFIG_PATH:-$HOME/.kube/config}"
-ARGS=("$@")
-for ((i = 0; i < ${#ARGS[@]}; i++)); do
-  if [[ "${ARGS[$i]}" == "--kubeconfig" ]]; then CONFIG_PATH="${ARGS[$((i + 1))]}"; fi
-  if [[ "${ARGS[$i]}" == --kubeconfig=* ]]; then CONFIG_PATH="${ARGS[$i]#*=}"; fi
-done
-CONFIG_PATH=$(python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$CONFIG_PATH")
-mkdir -p "$(dirname "$CONFIG_PATH")"
-LOCKDIR="${CONFIG_PATH}.osdc-lock"
+
+LOCKDIR="/tmp/osdc-kubeconfig.lock"
+TIMEOUT=90
+STALE=45
 WAITED=0
+
+# Acquire lock
 while ! mkdir "$LOCKDIR" 2>/dev/null; do
-  if ((WAITED >= 90)); then
-    echo "ERROR: kubeconfig lock timeout; verify owner before orphan recovery." >&2
+  # Stale lock detection: if lock is older than STALE seconds, break it
+  if [[ -d "$LOCKDIR" ]]; then
+    lock_mtime=$(stat -f %m "$LOCKDIR" 2>/dev/null || stat -c %Y "$LOCKDIR" 2>/dev/null || echo 0)
+    lock_age=$(($(date +%s) - lock_mtime))
+    if ((lock_age > STALE)); then
+      echo "Breaking stale kubeconfig lock (${lock_age}s old)" >&2
+      rmdir "$LOCKDIR" 2>/dev/null || true
+      continue
+    fi
+  fi
+  if ((WAITED >= TIMEOUT)); then
+    echo "ERROR: Timed out waiting for kubeconfig lock after ${TIMEOUT}s" >&2
     exit 1
   fi
   sleep 1
-  WAITED=$((WAITED + 1))
+  ((WAITED++))
 done
+
+# Release lock on exit (normal, error, or signal)
 trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-aws eks update-kubeconfig "${ARGS[@]}" --kubeconfig "$CONFIG_PATH"
+
+# Run the actual command
+aws eks update-kubeconfig "$@"

@@ -34,15 +34,6 @@ source "$UPSTREAM_ROOT/scripts/kubectl-apply.sh"
 source "$UPSTREAM_ROOT/scripts/state-config.sh"
 : "${STATE_REGION:?state-config.sh did not export STATE_REGION}"
 CFG="$UPSTREAM_ROOT/scripts/cluster-config.py"
-export OSDC_ROOT="$REPO_ROOT" OSDC_UPSTREAM="$UPSTREAM_ROOT"
-export CLUSTERS_YAML="${CLUSTERS_YAML:-$REPO_ROOT/clusters.yaml}"
-if [[ -z "${OSDC_DEPLOY_SESSION:-}" ]]; then
-  # Direct invocation has the same plan/confirmation transaction as the recipe,
-  # regardless of the caller's current directory.
-  exec just --justfile "$UPSTREAM_ROOT/justfile" --working-directory "$REPO_ROOT" deploy-module "$CLUSTER" agent-sandbox
-fi
-source "$UPSTREAM_ROOT/scripts/deploy-session.sh"
-just --justfile "$UPSTREAM_ROOT/justfile" --working-directory "$REPO_ROOT" _prepare-deploy-target "$CLUSTER"
 
 # --- Cleanup trap (Harbor port-forward + temp files) ---
 PF_PID=""
@@ -53,13 +44,9 @@ cleanup() {
   [[ -n "$NETRC_FILE" ]] && rm -f "$NETRC_FILE" 2>/dev/null || true
   [[ -n "$IMAGE_TAR" ]] && rm -f "$IMAGE_TAR" 2>/dev/null || true
 }
-trap 'cleanup; deploy_kubeconfig_cleanup' EXIT
+trap cleanup EXIT
 
 NAMESPACE=ai-sandbox
-# Reuse one render for apply. A has no capacity file or ledger dependency.
-BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/")
-
-# --- Cluster configuration ---
 BUCKET_CFG=$(uv run "$CFG" "$CLUSTER" state_bucket)
 # Bedrock model for /run. Required: without it the agent clones but every task
 # returns errors.bedrock="no model configured".
@@ -68,8 +55,6 @@ if [[ -z "$BEDROCK_DEFAULT_MODEL_ID" ]]; then
   echo "[agent-sandbox] ERROR: agent_sandbox.default_model_id not set for $CLUSTER in clusters.yaml" >&2
   exit 1
 fi
-
-just --justfile "$UPSTREAM_ROOT/justfile" --working-directory "$REPO_ROOT" _agent-sandbox-drain-check "$CLUSTER" full verify
 
 # --- Build + push the images (mirrors modules/zombie-cleanup) ---
 # Content-hash tag per image over its own inputs, so a code change deploys a new
@@ -215,8 +200,8 @@ fi
 # reads the token from the Secret and sends it on each call, so a claimed pod does see it:
 # task pods are kept apart by sandbox-task-ingress, not by the token alone. Minted here on
 # the first deploy — it is internal to this namespace, unlike the GitHub credential.
-# Restore the original Secret if lost. Rotation requires an empty, paused namespace
-# and coordinated credential/template maintenance; deleting it is not a rotation API.
+# Rotate by deleting the Secret and redeploying (unclaimed warm pods keep the old digest
+# until they are replaced).
 #
 # TODO: a token per task pod, as sandboxd's guide recommends, so that one pod's token
 # opens no other (raised in pytorch/ci-infra#1178). Not done here because a claim cannot
@@ -226,19 +211,10 @@ fi
 # empty read, so any other failed read aborts here (set -e) instead of minting a second
 # token whose digest would lock the dispatcher out of every new pod. A new token is stored
 # before its digest reaches the template, so a deploy that dies in between leaves the two
-# agreeing. Whitespace is dropped only at the edges; internal whitespace is rejected before hashing.
+# agreeing. Whitespace is dropped before hashing, as the dispatcher does before sending it.
 SANDBOXD_TOKEN=$(kubectl get secret sandboxd-token -n "$NAMESPACE" --ignore-not-found -o jsonpath='{.data.token}' \
-  | base64 -d | uv run --project "$UPSTREAM_ROOT" "$UPSTREAM_ROOT/scripts/python/sandbox_token.py")
+  | base64 -d | tr -d '[:space:]')
 if [[ -z "$SANDBOXD_TOKEN" ]]; then
-  EXISTING_TEMPLATE=$(kubectl get deployment sandbox-dispatcher -n "$NAMESPACE" --ignore-not-found -o name)
-  TEMPLATE_CRD=$(kubectl get crd sandboxtemplates.extensions.agents.x-k8s.io --ignore-not-found -o name)
-  if [[ -n "$TEMPLATE_CRD" ]]; then
-    EXISTING_TEMPLATE+=$(kubectl get sandboxtemplate sandbox-task -n "$NAMESPACE" --ignore-not-found -o name)
-  fi
-  if [[ -n "$EXISTING_TEMPLATE" ]]; then
-    echo "[agent-sandbox] ERROR: existing installation lost sandboxd-token; restore the original Secret or complete coordinated credential/pool maintenance." >&2
-    exit 1
-  fi
   SANDBOXD_TOKEN=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   # A first deploy has no namespace yet. From stdin, so the token never appears in a
   # process listing.
@@ -276,7 +252,7 @@ kubectl wait --for=condition=Established --timeout=2m \
 
 # --- Apply manifests (substitute both images, region, model, role ARN, API CIDR, DNS) ---
 echo "[agent-sandbox] Applying base manifests (task image: ${AGENT_IMAGE}, dispatcher: ${DISPATCHER_IMAGE}, default model: ${BEDROCK_DEFAULT_MODEL_ID})..."
-printf '%s\n' "$BASE_MANIFESTS" \
+kubectl kustomize "$MODULE_DIR/kubernetes/base/" \
   | sed -e "s|__AGENT_IMAGE__|${AGENT_IMAGE}|g" \
     -e "s|__DISPATCHER_IMAGE__|${DISPATCHER_IMAGE}|g" \
     -e "s|__AWS_REGION__|${REGION}|g" \
@@ -336,7 +312,7 @@ fi
 # you want. Residual: a deploy interrupted between create and delete leaks one Job.
 # Prints how long an existing key set stays acceptable, or why it is not (exit 1).
 # Checks what can go wrong with a set after it was written: its age (the dispatcher
-# refuses one older than 24h or more than 300s in the future; this also wants two hours left
+# refuses one older than 24h or more than 300s in the future; this also wants an hour left
 # so the set outlives the rest of the deploy) and its shape. Key material
 # is not re-validated here: the refresher is the only writer (its Role can patch only this
 # ConfigMap) and it parses every set with the dispatcher's own PyJWT before writing it,
@@ -344,9 +320,9 @@ fi
 JWKS_USABLE_PY='
 import json, sys, time
 MAX_AGE_S, FUTURE_SKEW_S = 24 * 3600, 300
-# The rollout waits below can take 100 min; a set that expires before this script ends
+# The rollout waits below can take 15 min; a set that expires before this script ends
 # would make "Deployed" a lie. A healthy set, refreshed every 6h, has about 18h left.
-MIN_LEFT_S = 7200
+MIN_LEFT_S = 3600
 def bad(why):
     print(why)
     sys.exit(1)
@@ -369,7 +345,7 @@ if age > MAX_AGE_S:
 if age < -FUTURE_SKEW_S:
     bad(f"timestamped {int(-age)}s in the future")
 if MAX_AGE_S - age < MIN_LEFT_S:
-    bad(f"{int(age)}s old, expiring within two hours")
+    bad(f"{int(age)}s old, expiring within the hour")
 print(f"{int((MAX_AGE_S - age) // 60)} min")
 '
 JWKS_JOB="jwks-refresher-deploy-$(date +%s)"
@@ -467,19 +443,6 @@ fi
 # there is nothing to annotate and no restart to force: the webhook injects the token
 # when the pod is admitted, and a token-less proxy window cannot open.
 
-# A signing-key problem recorded above fails only after every necessary cluster
-# change, including restart, prune and credential revocation. Do not occupy the
-# deployment lock with long watches when failure is already certain.
-if [[ -n "$GIT_PROXY_RESTART_FAILED" ]]; then
-  echo "[agent-sandbox] ERROR: ${GIT_PROXY_RESTART_FAILED}" >&2
-fi
-if [[ -n "$JWKS_FATAL" ]]; then
-  echo "[agent-sandbox] ERROR: ${JWKS_FATAL}" >&2
-fi
-if [[ -n "$GIT_PROXY_RESTART_FAILED$JWKS_FATAL" ]]; then
-  exit 1
-fi
-
 # Not `|| true`: these are the only commands that verify the deploy worked, and the step
 # above them removes a credential. A crash-looping new pod leaves the old one serving,
 # and swallowing the failure tells the operator it succeeded. There is no task rollout to
@@ -491,8 +454,21 @@ kubectl rollout status deployment/sigv4-proxy -n "$NAMESPACE" --timeout=5m
 # the pod would otherwise sit in CreateContainerConfigError behind a green deploy, and
 # the first symptom would be a private clone failing inside a task.
 kubectl rollout status deployment/git-proxy -n "$NAMESPACE" --timeout=5m
-# Wait for updated availability; this does NOT establish that old Pods finished drain.
+# Availability check only: terminating old Pods can still be delivering responses.
 kubectl rollout status deployment/sandbox-dispatcher -n "$NAMESPACE" --timeout=10m
+
+# A signing-key problem recorded above fails the deploy only here, after every step that
+# changes the cluster: exiting before the git-proxy restart left a config change in this
+# deploy unapplied, and the re-run then read that config as unchanged and never restarted.
+if [[ -n "$GIT_PROXY_RESTART_FAILED" ]]; then
+  echo "[agent-sandbox] ERROR: ${GIT_PROXY_RESTART_FAILED}" >&2
+fi
+if [[ -n "$JWKS_FATAL" ]]; then
+  echo "[agent-sandbox] ERROR: ${JWKS_FATAL}" >&2
+fi
+if [[ -n "$GIT_PROXY_RESTART_FAILED$JWKS_FATAL" ]]; then
+  exit 1
+fi
 
 echo "[agent-sandbox] Deployed. The sandbox is callable from arc-runners like buildkitd,"
 echo "by a job presenting its GitHub OIDC token under a capability manifest; each call runs"

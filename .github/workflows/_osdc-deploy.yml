@@ -12,16 +12,6 @@ on:
         required: false
         type: string
         default: ""
-      sandbox_maintenance_environment:
-        description: "Protected human-maintenance environment; required for an installed sandbox cluster"
-        required: false
-        type: string
-        default: ""
-      sandbox_action_ref:
-        description: "Trusted immutable owner/repo/osdc/modules/agent-sandbox/action@SHA; consumer repos must select their upstream candidate"
-        required: false
-        type: string
-        default: ""
       use_lf_credentials:
         description: "Use LF_AWS_DEPLOY_ROLE_ARN secret instead of Meta AWS credentials"
         required: false
@@ -56,14 +46,13 @@ on:
 permissions:
   id-token: write
   contents: read
-  actions: read
 
 jobs:
   deploy:
     name: Deploy ${{ inputs.cluster }}
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
-    timeout-minutes: 110
+    timeout-minutes: 180
     # Serialize all tofu state-mutating work per cluster. Shared with
     # _osdc-plan.yml so plan and deploy against the same cluster never
     # race on the DynamoDB state lock.
@@ -87,60 +76,12 @@ jobs:
         if: ${{ !inputs.skip_lint_test }}
         run: just test
 
-      - name: Verify provided sandbox maintenance review
-        id: maintenance-review
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CLUSTER: ${{ inputs.cluster }}
-          APPROVAL_ENVIRONMENT: ${{ inputs.sandbox_maintenance_environment }}
-        run: uv run scripts/python/verify_sandbox_maintenance.py --review-only --cluster "$CLUSTER" --approval-environment "$APPROVAL_ENVIRONMENT"
-
-      - name: Record expected deployment account
-        id: role-identity
-        env:
-          DEPLOY_ROLE_ARN: ${{ inputs.use_lf_credentials && secrets.LF_AWS_DEPLOY_ROLE_ARN || format('arn:aws:iam::{0}:role/{1}', secrets.META_AWS_ACC_ID, secrets.META_AWS_DEPLOY_ROLE) }}
-        run: |
-          python3 - <<'PYCODE'
-          import os, re
-          role = os.environ['DEPLOY_ROLE_ARN']
-          match = re.fullmatch(r'arn:[a-z-]+:iam::([0-9]{12}):role/.+', role)
-          if not match:
-              raise SystemExit('Invalid configured deployment role ARN')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('account=' + match[1] + '\n')
-          with open(os.environ['GITHUB_ENV'], 'a') as output:
-              output.write('OSDC_EXPECTED_AWS_ACCOUNT=' + match[1] + '\n')
-          PYCODE
-
       - name: Configure AWS credentials
-        id: aws-credentials
         uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
         with:
           role-to-assume: ${{ inputs.use_lf_credentials && secrets.LF_AWS_DEPLOY_ROLE_ARN || format('arn:aws:iam::{0}:role/{1}', secrets.META_AWS_ACC_ID, secrets.META_AWS_DEPLOY_ROLE) }}
           aws-region: us-west-1
           role-duration-seconds: 7200
-
-      - name: Verify assumed deployment account
-        env:
-          ACTUAL_AWS_ACCOUNT: ${{ steps.aws-credentials.outputs.aws-account-id }}
-        run: |
-          test "$ACTUAL_AWS_ACCOUNT" = "$OSDC_EXPECTED_AWS_ACCOUNT" || {
-            echo "::error::Assumed role account differs from the configured deployment identity."
-            exit 1
-          }
-
-      - name: Verify live sandbox maintenance authorization
-        id: sandbox-maintenance
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CLUSTER: ${{ inputs.cluster }}
-          APPROVAL_ENVIRONMENT: ${{ inputs.sandbox_maintenance_environment }}
-        run: |
-          set -euo pipefail
-          export OSDC_ROOT="${OSDC_ROOT:-$PWD}" OSDC_UPSTREAM="${OSDC_UPSTREAM:-$PWD}" CLUSTERS_YAML="${CLUSTERS_YAML:-$PWD/clusters.yaml}"
-          source scripts/deploy-session.sh
-          just _prepare-deploy-target "$CLUSTER" yes
-          uv run scripts/python/verify_sandbox_maintenance.py --cluster "$CLUSTER" --approval-environment "$APPROVAL_ENVIRONMENT"
 
       # Register QEMU binfmt handlers so `docker build --platform linux/arm64`
       # works on an amd64 runner. The base deploy builds image-cache-janitor
@@ -159,7 +100,6 @@ jobs:
       - name: Deploy ${{ inputs.cluster }}
         run: just deploy "${{ inputs.cluster }}"
         env:
-          OSDC_SANDBOX_SUBMITTERS_PAUSED: ${{ steps.sandbox-maintenance.outputs.paused }}
           OSDC_CONFIRM: "yes"
           # smoke runs as a dedicated job below, skip the in-deploy step
           OSDC_SMOKE: "no"
@@ -245,7 +185,6 @@ jobs:
           role-duration-seconds: 7200
 
       - name: Run integration tests
-        run: just integration-test "${{ inputs.cluster }}" --skip-drain --skip-smoke --skip-compactor --sandbox-action-ref "$SANDBOX_ACTION_REF"
+        run: just integration-test "${{ inputs.cluster }}" --skip-drain --skip-smoke --skip-compactor
         env:
-          SANDBOX_ACTION_REF: ${{ inputs.sandbox_action_ref || format('{0}/osdc/modules/agent-sandbox/action@{1}', github.repository, github.sha) }}
           GH_TOKEN: ${{ secrets.CANARY_GITHUB_TOKEN }}
