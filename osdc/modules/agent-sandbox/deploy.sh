@@ -53,7 +53,7 @@ NAMESPACE=ai-sandbox
 # one tree and deploy another. Steady load plus routine refresh blocks by default; additional
 # headroom scenarios remain visible diagnostics pending a maintainer policy decision.
 BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/")
-printf '%s\n' "$BASE_MANIFESTS" | uv run "$MODULE_DIR/scripts/python/validate_quota.py" -
+printf '%s\n' "$BASE_MANIFESTS" | uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/validate_quota.py" -
 
 # --- Cluster configuration ---
 BUCKET_CFG=$(uv run "$CFG" "$CLUSTER" state_bucket)

@@ -584,3 +584,15 @@ class TestWithRealYaml:
         assert code == 0
         out = capsys.readouterr().out
         assert "staging" in out
+
+
+@pytest.mark.parametrize("value", ["arc", None, {"arc": True}, [True], ["../arc"], ["bad name"], ["arc", "arc"]])
+@pytest.mark.parametrize("command", ["cluster_name", "modules", "enabled-modules", "has-module"])
+def test_invalid_modules_are_rejected_before_configuration_is_used(tmp_path, monkeypatch, capsys, value, command):
+    config = tmp_path / "invalid.yaml"
+    config.write_text(yaml.safe_dump({"clusters": {"test": {"cluster_name": "test", "modules": value}}}))
+    monkeypatch.setattr(cluster_config, "CONFIG_PATH", config)
+    assert run_main("test", command, "arc") == 1
+    captured = capsys.readouterr()
+    assert "modules" in captured.err
+    assert not captured.out

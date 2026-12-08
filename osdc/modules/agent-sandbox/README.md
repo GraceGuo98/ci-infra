@@ -413,7 +413,9 @@ granted but not routed fetches anonymously and 404s, routed but not allowlisted 
 manifest, and exposes `task-id`, `report`, `result-file` (the envelope as JSON) and, on a
 waited run, `outputs-dir`, `conclusion`, `execution_file` and `structured_output`. It retries
 `429` and complete `503` responses marked `dispatcher_draining`, both refusals before admission,
-with jittered backoff under one `max-wait` budget. That budget excludes admitted task execution.
+with jittered backoff under one `max-wait` budget for starting retry attempts. That budget
+excludes admitted task execution and is not a wall-clock bound on connection establishment
+or refusal-body reads, which still use the request socket timeout.
 Generic 503, truncated responses and connection failures are not retried.
 Pin it by commit sha; it runs with the calling job's identity.
 
@@ -728,10 +730,15 @@ work. The static quota check's default gate includes steady load and one routine
 to check one declared previous generation against the new final render. Without a previous render,
 generation scenarios are explicitly same-spec diagnostics and cannot be selected as strict gates.
 The baseline must describe the actual previous deployment, including its cap, replicas, task sizes
-and warm pools; a guessed baseline is not migration evidence. The overlap reserves both warm
-pool generations conservatively, and the larger declared refresh footprint. It still excludes
-repeated rollovers, older surviving generations and unbounded GC backlog. This change adds no global concurrency bound
-and does not enlarge ResourceQuota: a rollout can still encounter quota refusals.
+and warm pools; a guessed baseline is not migration evidence. The live shared pool can
+hand either template to either dispatcher generation during convergence: overlap uses the per-resource maximum across old/new templates for all
+active slots and both warm generations, plus the larger declared refresh footprint.
+`Recreate` removes old dispatcher Pod overlap but does not remove independent task Pod
+or Claim demand; GC completion is not established by Deployment strategy. Changing
+pool identities or template references is rejected when a previous render is supplied;
+that transition needs a separate migration model rather than this shared-pool bound. It still excludes
+repeated rollovers, older surviving generations and unbounded GC backlog. This change
+adds no global concurrency bound and does not enlarge ResourceQuota: a rollout can still encounter quota refusals.
 
 ## Limitations (prototype — read before trusting it)
 

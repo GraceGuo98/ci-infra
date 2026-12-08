@@ -104,6 +104,12 @@ class Resources:
     def budget(self) -> dict[str, int]:
         return {dimension: getattr(self, field) for dimension, field in DIMENSION_FIELDS.items()}
 
+    def maximum(self, other: Resources) -> Resources:
+        """Componentwise bound for a shared pool that can still hand out either template."""
+        return Resources(
+            **{field: max(getattr(self, field), getattr(other, field)) for field in DIMENSION_FIELDS.values()}
+        )
+
 
 def pod_resources(spec: dict) -> Resources:
     """Sum ordinary containers. Reject features requiring additional admission rules.
@@ -160,7 +166,9 @@ class Report:
     quotas: dict[str, Resources]
     scenarios: dict[str, Resources]
     generations: dict[str, Resources]
-    task_capacity: Resources
+    task: Resources
+    pools: dict[str, tuple[Resources, int]]
+    pool_refs: dict[str, str]
     warm: Resources
     refresh: Resources
 
@@ -223,6 +231,7 @@ def analyze(
     quotas = {}
     deployments = {}
     pools = {}
+    pool_refs = {}
     cron = None
     # Ignore only known non-workload resources. New controllers/CRs must not silently
     # disappear from a budget that would then falsely pass.
@@ -272,6 +281,7 @@ def analyze(
                 surge_count(spec),
             )
         elif kind == "SandboxWarmPool":
+            pool_refs[name] = spec["sandboxTemplateRef"]["name"]
             template = required("SandboxTemplate", spec["sandboxTemplateRef"]["name"])
             if "replicas" not in spec:
                 raise ValueError(f"SandboxWarmPool/{name}: explicit replicas required (CRD defaults to 1)")
@@ -308,15 +318,23 @@ def analyze(
     dispatcher_extra = dispatcher_pod * surge
     generations = {name: p * n for name, (p, n, _) in deployments.items()}
     previous = analyze(previous_documents, namespace) if previous_documents is not None else None
+    if previous and previous.pool_refs != pool_refs:
+        raise ValueError("pool identities/template references changed; a dedicated pool migration model is required")
     old_generations = previous.generations if previous else generations
     rolling = dispatcher.get("strategy", {}).get("type") != "Recreate"
     old_dispatcher = old_generations["sandbox-dispatcher"] if rolling else Resources()
-    old_tasks = (previous.task_capacity if previous else task * slots) if rolling else Resources()
-    # Conservatively reserve both declared warm generations when a baseline is supplied.
-    old_warm = previous.warm if previous else Resources()
-    refresh = Resources(
-        *(max(a, b) for a, b in zip(astuple(cron), astuple(previous.refresh if previous else cron), strict=True))
+    # Claims name a live shared pool, not an immutable per-dispatcher template. Both
+    # generations may obtain either template while the pool/controller converges.
+    task_upper = task.maximum(previous.task if previous else task)
+    old_slots = previous.slots if previous else slots
+    old_tasks = task_upper * old_slots  # independent Claim/Pod GC outlives even Recreate
+    previous_pools = previous.pools if previous else pools
+    new_warm_upper = sum(
+        (p.maximum(previous_pools.get(name, (p, 0))[0]) * n for name, (p, n) in pools.items()), Resources()
     )
+    old_warm = sum((p.maximum(pools.get(name, (p, 0))[0]) * n for name, (p, n) in previous_pools.items()), Resources())
+    transition_base = standing + new_warm_upper + task_upper * slots
+    refresh = cron.maximum(previous.refresh if previous else cron)
     all_terminating = sum(
         (
             generation
@@ -335,15 +353,17 @@ def analyze(
             # These two isolate infrastructure headroom at steady task concurrency.
             "dispatcher-refresh": steady + dispatcher_extra + cron,
             "refresh-overlap": steady + dispatcher_extra + cron * 2,
-            "dispatcher-termination": steady + old_dispatcher + old_warm + refresh,
-            "all-rollouts": steady + all_terminating + old_warm + refresh * 2,
+            "dispatcher-termination": transition_base + old_dispatcher + old_warm + refresh,
+            "all-rollouts": transition_base + all_terminating + old_warm + refresh * 2,
             # One complete old generation may still own tasks while the new generation
             # accepts its full cap. maxSurge does not bound terminating Pods.
-            "rollout-task-capacity": steady + old_dispatcher + old_tasks + old_warm + refresh,
+            "rollout-task-capacity": transition_base + old_dispatcher + old_tasks + old_warm + refresh,
             "unreclaimed-sandbox": steady + task * extra_sandboxes,
         },
         generations,
-        task * slots,
+        task,
+        pools,
+        pool_refs,
         warm,
         cron,
     )

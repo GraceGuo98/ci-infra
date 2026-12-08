@@ -41,16 +41,26 @@ UPSTREAM_ROOT="${OSDC_UPSTREAM:-$REPO_ROOT}"
 **Offline preflight.** `just preflight-modules <cluster>` exports the consumer's
 `OSDC_ROOT`, `OSDC_UPSTREAM` and `CLUSTERS_YAML`, validates selected module budgets,
 and writes the discovered module list to stdout (diagnostics go to stderr). Full deploy
-captures and reuses that checked list. A discovery failure is an error, not an empty list.
+discovers that list once, validates it after confirmation and reuses it in the real deployment
+loop. Cancelling does not run consumer hooks. A discovery failure is an error, not an empty list.
 For `agent-sandbox`, a selected module may provide executable `preflight.sh` for its own
-offline checks; it receives the quota command arguments and must return nonzero on failure.
+offline checks; it receives the selected cluster ID first, then the quota command arguments,
+and must return nonzero on failure. `OSDC_CLUSTER` also contains that target. A standalone
+hook invocation must set `OSDC_CLUSTER`; the YAML file alone does not select a cluster.
 Without a hook, a module declaring `scripts/python/validate_quota.py` is checked against
 its top-level `kubernetes/kustomization.yaml` apply graph, or `kubernetes/base/` when
 there is no top-level graph. Custom deploy scripts must validate any additional apply inputs.
 A consumer override without either contract retains the existing module layout contract,
-including script-only modules: preflight reports that its budget was **not validated**
-and never substitutes upstream manifests. It does not certify that custom module's quota.
+including script-only modules: automatic deployment preflight reports that its budget was
+**not validated** and never substitutes upstream manifests. Explicit quota options with no
+validation contract fail rather than returning an unchecked success. It does not certify that custom module's quota.
 The standard upstream agent-sandbox validator remains mandatory; missing inputs fail.
+Declared stock-compatible validators run with the upstream uv project so consumer Python
+dependencies do not control PyYAML availability. Hooks manage any custom dependency needs.
+Nested recipes inherit the resolved `OSDC_ROOT`, `OSDC_UPSTREAM` and `CLUSTERS_YAML`;
+explicit Just variable overrides are exported before children run. Quota arguments preserve
+individual boundaries, including paths containing spaces. Module lists must be YAML lists of
+unique names containing letters, digits, underscores or hyphens, with no leading hyphen.
 
 **Audit logging.** `deploy-module` wraps each invocation with `scripts/deploy-log.sh` calls (`deploy_log_start` / `deploy_log_finish`) at both `cmd` and `module` scope. Successes and failures are recorded and surfaced by `just deploy-history` and `just deploy-status`.
 

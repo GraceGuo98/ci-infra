@@ -45,6 +45,7 @@ import socket
 import time
 import urllib.parse
 import uuid
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import authorize
@@ -531,7 +532,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(202, {"task_id": task_id, "state": "running"})
 
     def log_message(self, fmt: str, *args) -> None:
-        print(f"[sandbox-dispatcher] {fmt % args}")
+        # BaseHTTPRequestHandler logs before writing the status line. A failed
+        # diagnostic pipe must not prevent delivery of an already completed result.
+        # The separate pre-execution task audit retains its existing failure policy.
+        with suppress(OSError):
+            print(f"[sandbox-dispatcher] {fmt % args}")
 
 
 class HTTPServerV6(ThreadingHTTPServer):

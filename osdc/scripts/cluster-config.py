@@ -23,6 +23,7 @@ Usage:
 """
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -34,6 +35,18 @@ CONFIG_PATH = Path(os.environ.get("CLUSTERS_YAML", Path(__file__).resolve().pare
 def load_config():
     with open(CONFIG_PATH) as f:
         return yaml.safe_load(f)
+
+
+def module_names(cluster_cfg):
+    """A module list is machine input, never an arbitrary iterable or path."""
+    modules = cluster_cfg.get("modules", [])
+    if not isinstance(modules, list) or any(
+        not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name) for name in modules
+    ):
+        raise ValueError("modules must be a list of module names (letters, digits, underscores and hyphens)")
+    if len(modules) != len(set(modules)):
+        raise ValueError("modules must not contain duplicates")
+    return modules
 
 
 def resolve(cluster_cfg, defaults, dotpath):
@@ -128,18 +141,22 @@ def main():
         sys.exit(1)
 
     cluster_cfg = clusters[cluster_id]
+    try:
+        modules = module_names(cluster_cfg)
+    except ValueError as error:
+        print(f"Error: {cluster_id}: {error}", file=sys.stderr)
+        sys.exit(1)
     cmd = sys.argv[2] if len(sys.argv) > 2 else "cluster_name"
 
     if cmd == "tfvars":
         tfvars(cluster_id, cluster_cfg, defaults)
     elif cmd == "has-module":
         module = sys.argv[3] if len(sys.argv) > 3 else ""
-        modules = cluster_cfg.get("modules", [])
         sys.exit(0 if module in modules else 1)
     elif cmd == "enabled-modules":
-        print(" ".join(cluster_cfg.get("modules", []) or []))
+        print(" ".join(modules))
     elif cmd == "modules":
-        for m in cluster_cfg.get("modules", []):
+        for m in modules:
             print(m)
     elif cmd == "state_bucket":
         print(cluster_cfg.get("state_bucket", f"ciforge-tfstate-{cluster_id}"))

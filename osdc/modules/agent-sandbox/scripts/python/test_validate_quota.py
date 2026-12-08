@@ -3,6 +3,7 @@
 import copy
 import io
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -159,11 +160,13 @@ def test_each_required_dimension_has_independent_limit(documents, capsys, dimens
     assert [line.strip().split(":")[0] for line in lines if "deficit=" in line] == [dimension]
 
 
-def test_recreate_has_no_old_generation_overlap(documents):
+def test_recreate_removes_only_dispatcher_pod_overlap(documents):
     dispatcher = resource(documents, "Deployment", "sandbox-dispatcher")["spec"]
     dispatcher["strategy"] = {"type": "Recreate"}
     report = analyze(documents)
-    assert report.scenarios["rollout-task-capacity"] == report.scenarios["steady-refresh"]
+    assert report.scenarios["dispatcher-termination"] == report.scenarios["steady-refresh"]
+    assert report.scenarios["rollout-task-capacity"].pods == 31
+    assert report.scenarios["rollout-task-capacity"].cpu_limits == 51200
 
 
 def test_unregistered_required_scenario_fails_closed(documents, monkeypatch, capsys):
@@ -233,10 +236,10 @@ def test_previous_resources_and_replicas_are_independent_of_new_specs(documents)
     resource(previous, "SandboxWarmPool", "sandbox-task")["spec"]["replicas"] = 1
     overlap = analyze(documents, previous_documents=previous).scenarios["rollout-task-capacity"]
     assert overlap.pods == 41  # new 18 + old 3 dispatchers + 18 tasks + 1 warm + refresh
-    assert overlap.cpu_limits == 106200  # 27 + 3 + 72 + 4 + .2 cores
+    assert overlap.cpu_limits == 130200  # new and old slots can both receive the shared 4-core template
     resource(documents, "Deployment", "sandbox-dispatcher")["spec"]["strategy"] = {"type": "Recreate"}
     recreated = analyze(documents, previous_documents=previous)
-    assert recreated.scenarios["rollout-task-capacity"].cpu_limits == 31200  # warm reservation remains conservative
+    assert recreated.scenarios["rollout-task-capacity"].cpu_limits == 127200  # only old dispatcher Pods disappear
 
 
 @pytest.mark.parametrize(
@@ -471,25 +474,38 @@ def test_cli_file_and_stdin(documents, tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("replicas", [2, 3])
-def test_real_deploy_preflight_stops_before_side_effects(documents, tmp_path, replicas):
+@pytest.mark.parametrize("real_uv", [False, True])
+def test_real_deploy_preflight_stops_before_side_effects(documents, tmp_path, replicas, real_uv):
     resource(documents, "Deployment", "sandbox-dispatcher")["spec"]["replicas"] = replicas
     manifest = tmp_path / "rendered.yaml"
     manifest.write_text(yaml.safe_dump_all(documents))
     kubectl = tmp_path / "kubectl"
     kubectl.write_text('#!/bin/sh\n[ "$1" = kustomize ] || exit 99\ncat "$RENDERED"\n')
     kubectl.chmod(0o755)
-    uv = tmp_path / "uv"
-    uv.write_text(f'#!/bin/sh\nshift\nexec "{sys.executable}" "$@"\n')
-    uv.chmod(0o755)
+    if real_uv:
+        assert shutil.which("uv") is not None
+    else:
+        uv = tmp_path / "uv"
+        uv.write_text(f'#!/bin/sh\nshift\n[ "$1" != --project ] || shift 2\nexec "{sys.executable}" "$@"\n')
+        uv.chmod(0o755)
+    consumer = tmp_path / "empty consumer"
+    consumer.mkdir()
+    (consumer / "pyproject.toml").write_text(
+        '[project]\nname="deploy-consumer"\nversion="0.0.0"\nrequires-python=">=3.12"\ndependencies=[]\n'
+    )
     deploy = (MODULE / "deploy.sh").read_text()
     start, end = deploy.index("# --- Quota preflight:"), deploy.index("# --- Cluster configuration ---")
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", deploy[start:end] + "\necho CONTINUED"],
+        cwd=consumer,
         env={
             **os.environ,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "MODULE_DIR": str(MODULE),
+            "UPSTREAM_ROOT": str(MODULE.parents[1]),
             "RENDERED": str(manifest),
+            "UV_OFFLINE": "true",
+            "UV_PYTHON": sys.executable,
         },
         capture_output=True,
         text=True,
@@ -499,3 +515,74 @@ def test_real_deploy_preflight_stops_before_side_effects(documents, tmp_path, re
     assert deploy.index("# --- Quota preflight:") < deploy.index("kubectl port-forward")
     assert deploy.count('kubectl kustomize "$MODULE_DIR/kubernetes/base/"') == 1
     assert "printf '%s\\n' \"$BASE_MANIFESTS\" \\\n" in deploy
+
+
+def test_shared_pool_update_budgets_new_template_for_old_and_new_slots(documents, capsys, tmp_path):
+    previous = copy.deepcopy(documents)
+    baseline = tmp_path / "previous.yaml"
+    baseline.write_text(yaml.safe_dump_all(previous))
+    container = resource(documents, "Deployment", "sandbox-dispatcher")["spec"]["template"]["spec"]["containers"][0]
+    next(e for e in container["env"] if e["name"] == "MAX_CONCURRENT_TASKS")["value"] = "4"
+    resource(documents, "SandboxTemplate", "sandbox-task")["spec"]["podTemplate"]["spec"]["containers"][0]["resources"][
+        "limits"
+    ]["cpu"] = "3"
+    hard = resource(documents, "ResourceQuota", "ai-sandbox")["spec"]["hard"]
+    for key in hard:
+        hard[key] = "1000" if key == "pods" or key.endswith(".cpu") else "1000Ti"
+    hard["limits.cpu"] = "54"  # isolate the review counterexample; production quota stays unchanged
+    overlap = analyze(documents, previous_documents=previous).scenarios["rollout-task-capacity"]
+    assert overlap.cpu_limits == 64200
+    code, out = run_cli(
+        documents, capsys, "--previous-manifest", str(baseline), "--require-scenario", "rollout-task-capacity"
+    )
+    assert code == 1
+    assert "FAIL rollout-task-capacity" in out.out
+
+
+def test_recreate_keeps_independent_old_task_pods_until_reclamation_is_proven(documents, capsys, tmp_path):
+    baseline = tmp_path / "previous.yaml"
+    baseline.write_text(yaml.safe_dump_all(documents))
+    resource(documents, "Deployment", "sandbox-dispatcher")["spec"]["strategy"] = {"type": "Recreate"}
+    overlap = analyze(documents).scenarios["rollout-task-capacity"]
+    assert overlap.pods == 31
+    assert overlap.cpu_limits == 51200
+    code, out = run_cli(
+        documents, capsys, "--previous-manifest", str(baseline), "--require-scenario", "rollout-task-capacity"
+    )
+    assert code == 1
+    assert "FAIL rollout-task-capacity" in out.out
+
+
+def test_shared_pool_bounds_each_resource_and_both_warm_generations(documents):
+    previous = copy.deepcopy(documents)
+    old_spec = resource(previous, "SandboxTemplate", "sandbox-task")["spec"]["podTemplate"]["spec"]["containers"][0]
+    new_spec = resource(documents, "SandboxTemplate", "sandbox-task")["spec"]["podTemplate"]["spec"]["containers"][0]
+    old_spec["resources"]["limits"]["cpu"] = "4"
+    new_spec["resources"]["limits"]["memory"] = "8Gi"
+    resource(previous, "SandboxWarmPool", "sandbox-task")["spec"]["replicas"] = 2
+    resource(documents, "SandboxWarmPool", "sandbox-task")["spec"]["replicas"] = 1
+    overlap = analyze(documents, previous_documents=previous).scenarios["rollout-task-capacity"]
+    assert overlap.pods == 36
+    assert overlap.cpu_limits == 112200  # 24 shared slots + 3 warm reservations at 4 cores, plus infrastructure
+    assert overlap.memory_limits >= 216 * 1024**3  # all 27 shared slots/warm reservations can receive 8Gi
+
+
+@pytest.mark.parametrize("change", ["pool-added", "template-reference-changed"])
+def test_unmodeled_pool_identity_migrations_fail_closed(documents, tmp_path, capsys, change):
+    previous = tmp_path / "previous.yaml"
+    previous.write_text(yaml.safe_dump_all(documents))
+    if change == "pool-added":
+        pool = copy.deepcopy(resource(documents, "SandboxWarmPool", "sandbox-task"))
+        pool["metadata"]["name"] = "spare"
+        documents.append(pool)
+    else:
+        template = copy.deepcopy(resource(documents, "SandboxTemplate", "sandbox-task"))
+        template["metadata"]["name"] = "replacement"
+        documents.append(template)
+        resource(documents, "SandboxWarmPool", "sandbox-task")["spec"]["sandboxTemplateRef"]["name"] = "replacement"
+    code, out = run_cli(
+        documents, capsys, "--previous-manifest", str(previous), "--require-scenario", "rollout-task-capacity"
+    )
+    assert code == 2
+    assert "dedicated pool migration model" in out.err
+    assert "PASS" not in out.out

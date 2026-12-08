@@ -1,6 +1,6 @@
 """Bounded drain, with real task admission, HTTP responses and subprocess SIGTERM.
 
-Only Kubernetes and sandboxd are substituted in the process tests. A file gate stands
+Only Kubernetes, sandboxd and external hostname resolution are substituted in the process tests. A file gate stands
 in for a slow RPC/response: assertions observe its entry before sending any signal.
 """
 
@@ -428,11 +428,14 @@ def test_coordinator_deadline_includes_close_and_watchdog(monkeypatch, outcome):
 # Executed in an independent Python process: no mock of admission, execution lifecycle,
 # HTTP serving, signal delivery, the drain loop, shutdown() or os._exit().
 BOOTSTRAP = r"""
-import os, runpy, sys, time
+import os, runpy, socket, sys, time
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import http_api, kube, sandboxd, sandboxd_files, tasks
 root = Path(sys.argv[2])
+# HTTPServer's server_bind performs reverse hostname DNS before listening. Keep that
+# external dependency local; sockets, IPv6, HTTP serving and signal delivery stay real.
+socket.getfqdn = lambda *_: "localhost"
 def gate(name):
     (root / (name + ".entered")).touch()
     while not (root / (name + ".release")).exists():
@@ -813,7 +816,8 @@ def test_successful_result_survives_claim_cleanup_failure(monkeypatch, error, br
 
 
 @pytest.mark.parametrize("finish_task", [True, False])
-def test_real_sigterm_with_closed_stdout_still_drains_or_times_out(tmp_path, finish_task):
+@pytest.mark.parametrize("accept", [None, "application/json", "multipart/form-data"])
+def test_real_sigterm_with_closed_stdout_still_drains_or_times_out(tmp_path, finish_task, accept):
     reader_fd, writer_fd = os.pipe()
     env = {
         **os.environ,
@@ -836,10 +840,23 @@ def test_real_sigterm_with_closed_stdout_still_drains_or_times_out(tmp_path, fin
             stderr=log,
         )
         writer.close()
+        replies = []
+        client = None
         try:
             wait_until(lambda: (tmp_path / "port").exists(), proc)
             port = int((tmp_path / "port").read_text())
-            assert request(port, "/run", b'{"wait":false}')[0] == 202
+            if accept is None:
+                assert request(port, "/run", b'{"wait":false}')[0] == 202
+            else:
+
+                def call():
+                    try:
+                        replies.append(request(port, "/run", b"{}", {"Accept": accept}))
+                    except (http.client.HTTPException, OSError) as exc:
+                        replies.append(exc)
+
+                client = threading.Thread(target=call)
+                client.start()
             wait_until(lambda: (tmp_path / "rpc.entered").exists(), proc)
             reader.close()  # real EPIPE on the next stdout write; stderr stays readable
             started = time.monotonic()
@@ -851,6 +868,19 @@ def test_real_sigterm_with_closed_stdout_still_drains_or_times_out(tmp_path, fin
             if finish_task:
                 (tmp_path / "rpc.release").touch()
             assert proc.wait(timeout=4) == (0 if finish_task else 1)
+            if client is not None:
+                client.join(4)
+                assert not client.is_alive()
+                if finish_task:
+                    assert isinstance(replies[0], tuple), replies
+                    assert replies[0][0] == 200
+                    assert (
+                        b"hello" in replies[0][1]
+                        if accept == "multipart/form-data"
+                        else json.loads(replies[0][1])["result"]["report"] == "ok"
+                    )
+                else:
+                    assert isinstance(replies[0], (http.client.HTTPException, OSError))
             if finish_task:
                 assert (tmp_path / "claim.deleted").exists()
             else:
@@ -860,3 +890,5 @@ def test_real_sigterm_with_closed_stdout_still_drains_or_times_out(tmp_path, fin
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=3)
+            if client is not None:
+                client.join(4)

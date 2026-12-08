@@ -158,7 +158,7 @@ def call_run(
     retrying = False
     last_status = 429
     while True:
-        # A retry must never be SENT past the budget. Checked before minting as well as
+        # A retry attempt must not START past the budget. Checked before minting as well as
         # after: a mint once the budget is spent is an OIDC request that can take its whole
         # timeout, and its failure would be reported instead of the 429 that stopped us.
         if retrying and clock() >= deadline:
