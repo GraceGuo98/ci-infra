@@ -307,7 +307,14 @@ def parse_args() -> argparse.Namespace:
         help="Target GitHub org key from arc-runners.additional_orgs (e.g. 'meta-pytorch'). "
         "Defaults to the cluster's primary org (the pytorch/pytorch-canary path).",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    from phases import validate_sandbox_action_ref
+
+    try:
+        validate_sandbox_action_ref(args.sandbox_action_ref)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 def main():

@@ -12,7 +12,11 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
+sys.path.insert(0, str(Path(os.environ.get("OSDC_UPSTREAM", Path(__file__).resolve().parents[4])) / "scripts/python"))
+
+from deploy_target import target
 from validate_upgrade import legacy_pods
 
 ROOT = "/api/v1/namespaces/ai-sandbox"
@@ -133,31 +137,20 @@ def check(api, *, paused, rehearse=False, deadline=2700, clock=time.monotonic, s
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["check", "rehearse"])
-    parser.add_argument("--cluster-name")
-    parser.add_argument("--region")
+    parser.add_argument("--cluster-id", required=True)
+    parser.add_argument("--cluster-name", required=True)
+    parser.add_argument("--region", required=True)
+    parser.add_argument("--allow-missing-cluster", action="store_true")
     args = parser.parse_args()
     try:
-        if args.cluster_name:
-            probe = subprocess.run(
-                [
-                    "aws",
-                    "eks",
-                    "describe-cluster",
-                    "--name",
-                    args.cluster_name,
-                    "--region",
-                    args.region,
-                    "--output",
-                    "json",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            if probe.returncode:
-                if "(ResourceNotFoundException)" in probe.stderr and args.command == "check":
-                    return 0
-                raise ValueError("cannot prove target cluster existence")
+        present = target(
+            args.cluster_id,
+            args.cluster_name,
+            args.region,
+            allow_missing=args.allow_missing_cluster and args.command == "check",
+        )
+        if not present:
+            return 0  # proven new EKS, no kubectl read/write against another context
         check(
             Kubectl(),
             paused=os.environ.get("OSDC_SANDBOX_SUBMITTERS_PAUSED") == "yes",

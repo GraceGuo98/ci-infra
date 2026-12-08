@@ -6,27 +6,77 @@ The pre-merge CI runs the OSDC validation battery against the `meta-staging-aws-
 
 ## Workflow shape
 
-The workflow is defined in `.github/workflows/osdc-pre-merge.yml` and triggers on `merge_group` and `workflow_dispatch`. It is composed of four jobs:
+The workflow is defined in `.github/workflows/osdc-pre-merge.yml` and triggers on `merge_group` and `workflow_dispatch`. It is composed of five jobs:
 
 1. `changes` — uses `dorny/paths-filter` to detect whether the PR touches osdc-related files. Outputs `osdc: true|false`.
-2. `deploy-fast` — calls reusable `_osdc-deploy.yml` (lint+test → deploy `meta-staging-aws-ue1` → resume and verify its configured runner limits → smoke + integration tests). Runs only when osdc files changed.
-3. `slow-tests` — calls reusable `_osdc-slow-tests.yml` (load-test → compactor + janitor → drain-test). Runs after `deploy-fast` succeeds. Informational only. Drain/undrain waits for both compactor and janitor, because it changes runner limits cluster-wide.
-4. `pre-merge-ok` — marker job that always runs and reports SUCCESS when the gate is satisfied.
+2. `sandbox-maintenance` — protected human approval for the exact cluster, candidate SHA, workflow run and attempt. Reviewers must first pause all sandbox producers and collect results (see below).
+3. `deploy-fast` — calls reusable `_osdc-deploy.yml` (lint+test → deploy `meta-staging-aws-ue1` → resume and verify its configured runner limits → smoke + integration tests). Runs only when osdc files changed.
+4. `slow-tests` — calls reusable `_osdc-slow-tests.yml` (load-test → compactor + janitor → drain-test). Runs after `deploy-fast` succeeds. Informational only. Drain/undrain waits for both compactor and janitor, because it changes runner limits cluster-wide.
+5. `pre-merge-ok` — marker job that always runs and reports SUCCESS when the gate is satisfied.
 
 Dependency chain:
 
-```
-┌─────────┐     ┌─────────────┐     ┌────────────┐
-│ changes │───▶ │ deploy-fast │───▶ │ slow-tests │
-└────┬────┘     └──────┬──────┘     └────────────┘
-     │                 │
-     │                 ▼
-     │          ┌──────────────┐
-     └────────▶ │ pre-merge-ok │
-                └──────────────┘
+```text
+changes → sandbox-maintenance → deploy-fast → slow-tests
+   └───────────────┴───────────────┴─────→ pre-merge-ok
 ```
 
-`pre-merge-ok` depends on `changes` and `deploy-fast`, but NOT on `slow-tests`.
+`pre-merge-ok` depends on `changes`, `sandbox-maintenance` and `deploy-fast`, but NOT on `slow-tests`.
+
+## Sandbox maintenance approval (standalone PR A)
+
+The sandbox currently configured on staging has local admission only. Ordinary full/base
+updates must pause producers and drain before changing their dependencies. This workflow
+does not automate pausing arbitrary external producers and does not claim lossless
+full-load rolling updates or namespace-wide admission. It uses an explicit maintenance
+review rather than setting an unconditional `OSDC_SANDBOX_SUBMITTERS_PAUSED=yes`.
+
+A repository administrator must configure the **`osdc-sandbox-maintenance` GitHub
+environment with required human reviewers**, enable prevention of self-review as
+appropriate, and restrict deployments to trusted merge-queue/manual candidate refs.
+This repository change does not configure those remote settings. Without a matching
+server-side approval, including when GitHub auto-creates an unprotected environment,
+the verification job fails closed and deployment does not start.
+
+For each queued candidate:
+
+1. While `sandbox-maintenance` waits, coordinate the maintenance window. Pause **all**
+   sandbox producers externally. Collect all asynchronous results and let synchronous
+   calls finish receiving their complete responses and files. Keep caller runners,
+   proxies, controller and storage alive. Hold that pause through deploy and validation.
+   Do not queue another `osdc-staging` workflow to perform this work: this run already
+   holds that concurrency group. If the pause cannot be established, reject the review.
+2. For the first upgrade, legacy dispatcher Pods do not gain the new shutdown protocol.
+   After requests and responses have finished and results have been collected, use the
+   separately authorized manual maintenance procedure to remove those legacy Pods.
+   Confirm no live or terminating legacy Pods remain. The gate deliberately still
+   rejects them; this approval is not permission to kill an in-flight legacy task.
+3. Approve the **`osdc-sandbox-maintenance`** environment deployment with exactly this
+   comment, substituting the current run's full SHA, numeric run ID and run attempt
+   shown by GitHub (a rerun needs a new receipt):
+
+   ```text
+   sandbox-paused-and-collected cluster=meta-staging-aws-ue1 sha=<40-character-SHA> run=<run-id> attempt=<run-attempt>
+   ```
+
+4. The approval job and reusable deploy job both verify the current run metadata and
+   [GitHub review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run).
+   Missing reviews, rejected receipts, bots, wrong environments and stale SHA/run/attempt
+   receipts cannot emit `paused=yes`. The reusable job checks before obtaining AWS
+   credentials. Configurations without the sandbox module need no sandbox receipt.
+5. `just deploy` selects a private target kubeconfig, verifies its EKS endpoint and CA,
+   checks actual old Pods, scales supported dispatchers to zero, and waits for Pods,
+   Claims and Sandboxes before base changes. Failed checks/deployment keep producers
+   paused; repair and revalidate before resuming. Resume all producers only after
+   deployment, caller dependencies, smoke and integration validation succeed.
+
+Reusable callers that add `agent-sandbox` must provide this protected review step and
+pass `sandbox_maintenance_environment: osdc-sandbox-maintenance`; setting that string
+alone does not authorize anything. Production configurations currently omit sandbox.
+No real staging run or environment-settings change is evidenced by local mocked tests.
+The pinned-client multi-minute task/file delivery rehearsal remains a separate pending
+acceptance; see the sandbox README. Allow for human approval and drain time as well
+as the CI battery when configuring the merge-queue timeout below.
 
 ## Fast vs slow jobs
 
@@ -42,7 +92,7 @@ Dependency chain:
 `pre-merge-ok` is the SOLE required check on the merge queue. It always runs (no path filter) and reports SUCCESS when either:
 
 - the path filter excluded the PR (no osdc changes), or
-- `deploy-fast` succeeded.
+- `sandbox-maintenance` and `deploy-fast` both succeeded.
 
 It is independent of `slow-tests` — slow failures do not flip the marker red.
 

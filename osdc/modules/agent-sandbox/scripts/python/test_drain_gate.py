@@ -141,17 +141,40 @@ def test_kubectl_queries_fail_closed_and_reject_partial_inventory(monkeypatch):
 
 @pytest.mark.parametrize("command", ["check", "rehearse"])
 def test_cli_dispatches_to_real_standalone_gate(monkeypatch, command):
-    monkeypatch.setattr(gate.sys, "argv", ["gate", command])
+    monkeypatch.setattr(
+        gate.sys,
+        "argv",
+        ["gate", command, "--cluster-id", "fixture", "--cluster-name", "fixture", "--region", "us-east-1"],
+    )
+    monkeypatch.setattr(gate, "target", lambda *a, **kw: True)
     monkeypatch.setattr(gate, "Kubectl", API)
     assert gate.main() == (1 if command == "rehearse" else 0)
 
 
 @pytest.mark.parametrize("exists", [True, False])
 def test_full_deploy_new_cluster_probe_requires_verified_absence(monkeypatch, exists):
-    monkeypatch.setattr(gate.sys, "argv", ["gate", "check", "--cluster-name", "fixture", "--region", "us-east-1"])
     monkeypatch.setattr(
-        gate.subprocess,
-        "run",
-        lambda *a, **kw: SimpleNamespace(returncode=1, stderr="Forbidden" if exists else "(ResourceNotFoundException)"),
+        gate.sys,
+        "argv",
+        [
+            "gate",
+            "check",
+            "--cluster-id",
+            "fixture",
+            "--cluster-name",
+            "fixture",
+            "--region",
+            "us-east-1",
+            "--allow-missing-cluster",
+        ],
     )
+
+    def target(*args, **kw):
+        assert kw["allow_missing"]
+        if exists:
+            raise ValueError("target selection failed")
+        return False
+
+    monkeypatch.setattr(gate, "target", target)
+    monkeypatch.setattr(gate, "Kubectl", lambda: pytest.fail("no inventory before identity check"))
     assert gate.main() == (1 if exists else 0)

@@ -202,6 +202,7 @@ deploy cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
     CNAME=$(uv run "{{CFG}}" "$CLUSTER" cluster_name)
     # Discover once, but do not run custom checks until the user confirms.
     MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
@@ -227,7 +228,7 @@ deploy cluster:
     fi
 
     # Select the target before the online pre-mutation barrier.
-    just kubeconfig "$CLUSTER" || echo "Initial target context unavailable; audit may be deferred until EKS exists." >&2
+    just _prepare-deploy-target "$CLUSTER" yes
 
     if [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
         just _agent-sandbox-drain-check "$CLUSTER" full
@@ -332,6 +333,7 @@ deploy-base cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
     REGION=$(uv run {{CFG}} "$CLUSTER" region)
     CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
     BUCKET=$(uv run {{CFG}} "$CLUSTER" state_bucket)
@@ -348,7 +350,7 @@ deploy-base cluster:
         exit 1
     fi
 
-    just kubeconfig "$CLUSTER" || echo "Initial target context unavailable; audit may be deferred until EKS exists." >&2
+    just _prepare-deploy-target "$CLUSTER" yes
 
     # Direct base-only updates must use the same pre-mutation sandbox barrier as
     # full deployment. They intentionally leave admission paused until the module
@@ -413,9 +415,7 @@ deploy-base cluster:
     fi
 
     echo ""
-    echo "Updating kubeconfig for $CNAME ($REGION)..."
-    NO_PROXY="${NO_PROXY:-},.eks.amazonaws.com" no_proxy="${no_proxy:-},.eks.amazonaws.com" \
-      "{{UPSTREAM}}/scripts/kubeconfig-lock.sh" --name "$CNAME" --region "$REGION" --alias "$CNAME"
+    just _prepare-deploy-target "$CLUSTER"
 
     echo ""
     echo "━━━ BASE: Mirror bootstrap images ━━━"
@@ -471,6 +471,7 @@ deploy-module cluster module force="":
         export HELM_FORCE_UPGRADE=1
     fi
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
     MODULE="{{module}}"
     export OSDC_CLUSTER="$CLUSTER"
     REGION=$(uv run "{{CFG}}" "$CLUSTER" region)
@@ -502,7 +503,7 @@ deploy-module cluster module force="":
     fi
 
     # Configure the target only after the offline gate, before any cluster operation.
-    just kubeconfig "$CLUSTER"
+    just _prepare-deploy-target "$CLUSTER"
 
     if [[ "$MODULE" == "agent-sandbox" && "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" != "1" ]]; then
         just _agent-sandbox-drain-check "$CLUSTER"
@@ -2019,6 +2020,18 @@ _configure-harbor-projects:
 # TESTING
 # ============================================================================
 
+# A target is selected in a private file and verified before any cluster write.
+[private]
+_prepare-deploy-target cluster allow_missing='no':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{UPSTREAM}}/scripts/mise-activate.sh"
+    CNAME=$(uv run "{{CFG}}" "{{cluster}}" cluster_name)
+    REGION=$(uv run "{{CFG}}" "{{cluster}}" region)
+    FLAGS=(prepare --cluster-id "{{cluster}}" --cluster-name "$CNAME" --region "$REGION")
+    if [[ "{{allow_missing}}" == "yes" ]]; then FLAGS+=(--allow-missing); fi
+    uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/scripts/python/deploy_target.py" "${FLAGS[@]}"
+
 # Operator-owned drain barrier, independent of shared capacity admission.
 [private]
 _agent-sandbox-drain-check cluster kind='module':
@@ -2028,13 +2041,11 @@ _agent-sandbox-drain-check cluster kind='module':
     MODULE_DIR="{{ROOT}}/modules/agent-sandbox"
     [[ -d "$MODULE_DIR" ]] || MODULE_DIR="{{UPSTREAM}}/modules/agent-sandbox"
     [[ -f "$MODULE_DIR/scripts/python/drain_gate.py" ]] || exit 0
-    FLAGS=()
-    if [[ "{{kind}}" == "full" ]]; then
-        CNAME=$(uv run "{{CFG}}" "{{cluster}}" cluster_name)
-        REGION=$(uv run "{{CFG}}" "{{cluster}}" region)
-        FLAGS+=(--cluster-name "$CNAME" --region "$REGION")
-    fi
-    uv run --project "{{UPSTREAM}}" "$MODULE_DIR/scripts/python/drain_gate.py" check "${FLAGS[@]}"
+    CNAME=$(uv run "{{CFG}}" "{{cluster}}" cluster_name)
+    REGION=$(uv run "{{CFG}}" "{{cluster}}" region)
+    FLAGS=(check --cluster-id "{{cluster}}" --cluster-name "$CNAME" --region "$REGION")
+    if [[ "{{kind}}" == "full" ]]; then FLAGS+=(--allow-missing-cluster); fi
+    uv run --project "{{UPSTREAM}}" "$MODULE_DIR/scripts/python/drain_gate.py" "${FLAGS[@]}"
 
 # Paused producers, existing synchronous client left running, dispatcher only.
 rehearse-agent-sandbox-drain cluster:
@@ -2042,8 +2053,12 @@ rehearse-agent-sandbox-drain cluster:
     set -euo pipefail
     source "{{UPSTREAM}}/scripts/mise-activate.sh"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
-    just kubeconfig "{{cluster}}"
-    uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/modules/agent-sandbox/scripts/python/drain_gate.py" rehearse
+    CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
+    just _prepare-deploy-target "$CLUSTER"
+    CNAME=$(uv run "{{CFG}}" "$CLUSTER" cluster_name)
+    REGION=$(uv run "{{CFG}}" "$CLUSTER" region)
+    uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/modules/agent-sandbox/scripts/python/drain_gate.py" rehearse --cluster-id "$CLUSTER" --cluster-name "$CNAME" --region "$REGION"
 
 # Run all tests across the project
 test:

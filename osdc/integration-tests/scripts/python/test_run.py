@@ -2255,3 +2255,46 @@ def test_candidate_workflow_uses_the_pinned_action_for_every_sandbox_call():
     )
     assert output.count("uses: " + ref) == 3
     assert "agent-sandbox/action@main" not in output
+
+
+@pytest.mark.parametrize(
+    "ref", ["x/y/osdc/modules/agent-sandbox/action@main", "x/y/osdc/modules/agent-sandbox/action@abc123", ""]
+)
+def test_main_rejects_invalid_candidate_before_any_external_operation(monkeypatch, tmp_path, ref):
+    import run
+
+    monkeypatch.setattr(
+        run.sys,
+        "argv",
+        [
+            "run",
+            "--cluster-id",
+            "fixture",
+            "--clusters-yaml",
+            str(tmp_path / "missing.yaml"),
+            "--upstream-dir",
+            str(tmp_path),
+            "--root-dir",
+            str(tmp_path),
+            "--sandbox-action-ref",
+            ref,
+        ],
+    )
+    for name in (
+        "cleanup_stale_prs",
+        "clear_staging_pools",
+        "ensure_canary_repo",
+        "prepare_pr",
+        "resolve_ci_docker_hash",
+        "verify_ecr_image_exists",
+    ):
+        import phases
+
+        monkeypatch.setattr(
+            run if hasattr(run, name) else phases,
+            name,
+            lambda *a, **kw: pytest.fail("external operation before validation"),
+        )
+    with pytest.raises(SystemExit) as exc:
+        run.main()
+    assert exc.value.code == 2

@@ -329,10 +329,12 @@ anywhere under `/workspace`, so who can reach it is the boundary:
   warm pod exists before its task. Each call does hand the token to that pod's `sandboxd`,
   which runs the task as the same user, so treat it as readable by task code: the network
   rule above is what keeps task pods apart, and the token covers what that rule does not
-  see. Rotate only during coordinated maintenance: pause submitters, drain all dispatcher
-  replicas and collect results, scale the Deployment to zero and wait for its actual Pods
-  and task Claims to disappear, then replace the Secret, replace old warm Pods, redeploy
-  and validate before resuming callers. Do not delete the Secret during ordinary rollout.
+  see. This PR does not provide a supported credential-rotation procedure. Restore
+  the original Secret if it is lost; do not delete or replace it as a rotation API.
+  A Secret/template digest mismatch intentionally blocks deployment. A future
+  rotation procedure must coordinate both values and remove every old task/warm
+  Pod while producers remain paused and dispatcher remains at zero replicas;
+  replacing only the Secret and redeploying is not supported.
   Each task pins its first RPC credential through input, execution and output transfers;
   this preserves in-flight output access but does not make mixed warm-pool digests safe.
 - **No TLS** (`sandboxd` does not terminate it): the prompt and result cross the pod
@@ -852,6 +854,20 @@ when the per-attempt annotation matches. A GET racing a still-pending POST, an A
 outage or forced process exit can still leave cleanup to `shutdownTime`.
 
 
-The AWS renewal and generic kubeconfig-lock changes from the development branch
-are deliberately separate from this change. Use one operator/context per cluster
-and a valid credential session for the whole controlled upgrade.
+Deployment entrypoints now create a private kubeconfig for the selected cluster and
+inherit it through nested recipes. Before inventory or scale-down, they match the
+selected API endpoint and certificate authority against `aws eks describe-cluster`.
+Selection, authorization, configuration and identity errors stop before mutations;
+only an explicit EKS `ResourceNotFoundException` permits the first-install exemption.
+After creating EKS the identity is verified again before Kubernetes/base deployment.
+The operator's shared current-context is never a fallback, and temporary contexts
+are removed on exit. AWS renewal and generic kubeconfig-lock changes remain separate;
+use a valid credential session for the entire controlled upgrade.
+
+The merge queue uses a protected `osdc-sandbox-maintenance` human review, bound to
+cluster, full candidate SHA, workflow run and attempt. Reviewers must pause all
+producers and collect results before approving; CI verifies GitHub's review history
+rather than hardcoding the pause acknowledgment. Repository environment protection
+must be configured before enabling this path. See [CI maintenance instructions](../../docs/ci-pre-merge.md#sandbox-maintenance-approval-standalone-pr-a)
+for the exact receipt and the first legacy-upgrade procedure. No real staging
+rehearsal or remote environment configuration has been performed by this change.

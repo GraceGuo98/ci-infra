@@ -34,6 +34,9 @@ source "$UPSTREAM_ROOT/scripts/kubectl-apply.sh"
 source "$UPSTREAM_ROOT/scripts/state-config.sh"
 : "${STATE_REGION:?state-config.sh did not export STATE_REGION}"
 CFG="$UPSTREAM_ROOT/scripts/cluster-config.py"
+# Direct module entry also owns a verified context; never reuse shared current-context.
+source "$UPSTREAM_ROOT/scripts/deploy-kubeconfig.sh"
+just _prepare-deploy-target "$CLUSTER"
 
 # --- Cleanup trap (Harbor port-forward + temp files) ---
 PF_PID=""
@@ -44,12 +47,12 @@ cleanup() {
   [[ -n "$NETRC_FILE" ]] && rm -f "$NETRC_FILE" 2>/dev/null || true
   [[ -n "$IMAGE_TAR" ]] && rm -f "$IMAGE_TAR" 2>/dev/null || true
 }
-trap cleanup EXIT
+trap 'cleanup; deploy_kubeconfig_cleanup' EXIT
 
 NAMESPACE=ai-sandbox
 # Reuse one render for apply. A has no capacity file or ledger dependency.
 BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/")
-uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/drain_gate.py" check
+uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/drain_gate.py" check --cluster-id "$CLUSTER" --cluster-name "$CNAME" --region "$REGION"
 
 # --- Cluster configuration ---
 BUCKET_CFG=$(uv run "$CFG" "$CLUSTER" state_bucket)
