@@ -202,6 +202,7 @@ deploy cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
     CNAME=$(uv run "{{CFG}}" "$CLUSTER" cluster_name)
     # Discover once, but do not run custom checks until the user confirms.
     MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
@@ -228,6 +229,10 @@ deploy cluster:
 
     just _preflight-selected-modules "$CLUSTER" "$MODULES"
 
+    # Populate the private context for audit on existing clusters. EKS may not
+    # exist on the first deployment; base configures it after creation in that case.
+    just kubeconfig "$CLUSTER" || echo "Initial target context unavailable; audit may be deferred until EKS exists." >&2
+
     # Deploy audit logging (after confirmation to avoid orphaned "started" entries)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
     DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy")
@@ -242,6 +247,10 @@ deploy cluster:
 
     # Recycle Karpenter nodes if configured (e.g., staging — ensures fresh userData/AMI)
     RECYCLE=$(uv run {{CFG}} "$CLUSTER" recycle_karpenter_nodes false)
+    if [ "$RECYCLE" = "true" ] && [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
+        echo "Skipping automatic node recycling: agent-sandbox tasks and their callers require coordinated maintenance."
+        RECYCLE=false
+    fi
     if [ "$RECYCLE" = "true" ]; then
         echo ""
         echo "── Recycling Karpenter nodes (recycle_karpenter_nodes=true) ──"
@@ -317,6 +326,7 @@ deploy-base cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
     REGION=$(uv run {{CFG}} "$CLUSTER" region)
     CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
     BUCKET=$(uv run {{CFG}} "$CLUSTER" state_bucket)
@@ -332,6 +342,8 @@ deploy-base cluster:
         echo ""
         exit 1
     fi
+
+    just kubeconfig "$CLUSTER" || echo "Initial target context unavailable; audit may be deferred until EKS exists." >&2
 
     # Deploy audit logging (after preflight to avoid orphaned "started" entries)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
@@ -444,6 +456,7 @@ deploy-module cluster module force="":
         export HELM_FORCE_UPGRADE=1
     fi
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
     MODULE="{{module}}"
     export OSDC_CLUSTER="$CLUSTER"
     REGION=$(uv run "{{CFG}}" "$CLUSTER" region)
@@ -870,10 +883,19 @@ recycle-nodes cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
     CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
 
     # Ensure kubectl is configured for the target cluster
     just kubeconfig "$CLUSTER"
+
+    # Neither rollout status nor old dispatcher deletion proves that task Pods
+    # or their runner callers are finished. No unguarded all-node deletion here.
+    SANDBOX_NAMESPACE=$(kubectl get namespace ai-sandbox --ignore-not-found -o name)
+    if [[ -n "$SANDBOX_NAMESPACE" ]]; then
+        echo "Refusing all-node recycling while the ai-sandbox namespace exists; use a coordinated maintenance procedure." >&2
+        exit 1
+    fi
 
     echo "Recycling all Karpenter nodes for $CLUSTER ($CNAME)..."
 

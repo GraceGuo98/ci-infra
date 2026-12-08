@@ -45,10 +45,10 @@ import socket
 import time
 import urllib.parse
 import uuid
-from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import authorize
+import diagnostics
 import harness
 import manifest
 import multipart
@@ -505,7 +505,8 @@ class Handler(BaseHTTPRequestHandler):
         args = f"; harness_args {json.dumps(list(grant.harness_args))}" if grant.harness_args else ""
         print(
             f"[sandbox-dispatcher] task {task_id} granted to {grant.caller} under "
-            f"{grant.manifest or 'no manifest'} ({grant.workflow_ref or 'no workflow'}){files}{args}"
+            f"{grant.manifest or 'no manifest'} ({grant.workflow_ref or 'no workflow'}){files}{args}",
+            flush=True,
         )
 
         if spec.get("wait", True):
@@ -535,8 +536,7 @@ class Handler(BaseHTTPRequestHandler):
         # BaseHTTPRequestHandler logs before writing the status line. A failed
         # diagnostic pipe must not prevent delivery of an already completed result.
         # The separate pre-execution task audit retains its existing failure policy.
-        with suppress(OSError):
-            print(f"[sandbox-dispatcher] {fmt % args}")
+        diagnostics.emit(f"[sandbox-dispatcher] {fmt % args}")
 
 
 class HTTPServerV6(ThreadingHTTPServer):

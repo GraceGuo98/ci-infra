@@ -329,7 +329,12 @@ anywhere under `/workspace`, so who can reach it is the boundary:
   warm pod exists before its task. Each call does hand the token to that pod's `sandboxd`,
   which runs the task as the same user, so treat it as readable by task code: the network
   rule above is what keeps task pods apart, and the token covers what that rule does not
-  see. Rotate by deleting the Secret and redeploying.
+  see. Rotate only during coordinated maintenance: pause submitters, drain all dispatcher
+  replicas and collect results, scale the Deployment to zero and wait for its actual Pods
+  and task Claims to disappear, then replace the Secret, replace old warm Pods, redeploy
+  and validate before resuming callers. Do not delete the Secret during ordinary rollout.
+  Each task pins its first RPC credential through input, execution and output transfers;
+  this preserves in-flight output access but does not make mixed warm-pool digests safe.
 - **No TLS** (`sandboxd` does not terminate it): the prompt and result cross the pod
   network in plaintext, as they already do on the caller's `/run`.
 - Code inside a task can reach its own `sandboxd`, which gains it nothing: it already runs
@@ -417,6 +422,10 @@ with jittered backoff under one `max-wait` budget for starting retry attempts. T
 excludes admitted task execution and is not a wall-clock bound on connection establishment
 or refusal-body reads, which still use the request socket timeout.
 Generic 503, truncated responses and connection failures are not retried.
+Automatic retries require a bounded, complete Content-Length refusal; chunked and
+close-delimited refusals are returned without retry. A complete 429 may retry even
+without valid JSON, while 503 additionally requires `dispatcher_draining`. The retry
+budget limits starting new attempts, not connection wall time or task duration.
 Pin it by commit sha; it runs with the calling job's identity.
 
 ```yaml
@@ -705,7 +714,13 @@ is not a total drain deadline, and `rollout status` does not wait for terminatin
 Pods. Neither is proof that old responses were delivered. A separate old-Pod UID/drain
 barrier is still required before dependent destructive operations. The signing-key fallback requires two
 hours of remaining validity. The workflow's existing 180-minute job and two-hour AWS
-session are unchanged; a slow overall deployment can still exhaust that session.
+session duration remain unchanged. The trusted reusable deploy job now switches from
+static environment credentials to an AWS `credential_process` provider. It obtains a
+fresh GitHub OIDC identity and returns expiring STS credentials whenever the AWS SDK
+requests renewal. The 180-minute job deadline remains a separate upper bound; renewal
+or network failure still fails the deployment rather than extending that job deadline.
+Local deployments keep their existing credential provider and must provide renewal
+when they need the full watch budget.
 
 Ordinary execution exceptions record a failed result without leaking a slot;
 claim deletion errors are logged without replacing successful results or output files;
@@ -718,11 +733,16 @@ Validate endpoint removal, long tasks, claim expiry and rollout timing on stagin
 local process tests cannot establish EKS, gVisor or ingress behavior.
 
 The first upgrade from an image without drain support cannot protect requests on the
-old Pods: pause submitters, confirm old requests are finished and asynchronous results
+old Pods. The stock deploy script refuses a live legacy Pod without the readiness/hook/time-budget drain protocol, including terminating Pods. Pause submitters, confirm old requests are finished and asynchronous results
 collected, then upgrade. Validate draining on a subsequent rollout between supported
 versions. Uninstall, forced base-node updates, simultaneous proxy changes and the
-default full-deploy NodeClaim recycling are not lossless drain paths. They require a
-separate quiesce/dependency plan; `do-not-disrupt` alone is not a deployment barrier.
+forced NodeClaim recycling are not lossless drain paths. Full deployment now skips
+configured automatic all-node recycling when agent-sandbox is selected; explicit
+`just recycle-nodes` refuses while the `ai-sandbox` namespace exists, including after a dispatcher Deployment has been removed but orphaned tasks remain. This protects
+task nodes and runner callers together, without treating old dispatcher disappearance
+as a sufficient barrier. A future coordinated maintenance/recycling procedure must
+pause every producer and preserve caller dependencies before deleting nodes;
+`do-not-disrupt` alone is not a deployment barrier.
 
 Draining tasks still consume namespace quota while a new Ready replica can admit more
 work. The static quota check's default gate includes steady load and one routine JWKS refresh; use
@@ -804,3 +824,26 @@ adds no global concurrency bound and does not enlarge ResourceQuota: a rollout c
 Secret-backed data sources (ClickHouse, Grafana, CloudWatch) should be exposed as
 **vetted MCP servers** that hold the secrets and expose only specific tools — the
 same principle as the proxies, at a finer grain than a whole-host allowlist.
+
+### Review hardening boundaries
+
+Diagnostics use a bounded queue and a raw daemon writer. Saturation can drop diagnostic
+messages; it cannot block result delivery or drain coordination. The synchronous
+pre-execution task audit still must succeed and flush before starting the task.
+A failed Claim CREATE performs one finite ownership GET and UID-conditional DELETE
+when the per-attempt annotation matches. A GET racing a still-pending POST, an API
+outage or forced process exit can still leave cleanup to `shutdownTime`.
+
+The static Quantity parser deliberately accepts exact integer/millicpu CPU values and
+exact integer bytes with decimal/binary SI suffixes; exponent notation and quantities
+requiring rounding are rejected, rather than approximated. The single-pool model
+rejects additional declared Claim-producing identities and dispatcher workloads. It
+cannot infer workload or RBAC outside the final render. None of this is runtime
+shared capacity reservation or a guarantee of pre-admission namespace-quota `429`.
+
+Deployment recipes own a private temporary kubeconfig inherited only by nested
+recipes for the same cluster; concurrent deploys do not share `current-context`.
+First-deploy audit records before EKS configuration may be unavailable, but never use
+another cluster's context. Candidate action execution and real long-request rolling
+acceptance still require an explicitly trusted staging workflow; template smoke tests
+are configuration assertions, not evidence that a real rollout completed losslessly.

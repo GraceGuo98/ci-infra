@@ -53,6 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     timeout-minutes: 180
+    env:
+      OSDC_DEPLOY_ROLE_ARN: ${{ inputs.use_lf_credentials && secrets.LF_AWS_DEPLOY_ROLE_ARN || format('arn:aws:iam::{0}:role/{1}', secrets.META_AWS_ACC_ID, secrets.META_AWS_DEPLOY_ROLE) }}
     # Serialize all tofu state-mutating work per cluster. Shared with
     # _osdc-plan.yml so plan and deploy against the same cluster never
     # race on the DynamoDB state lock.
@@ -85,6 +87,16 @@ jobs:
           role-to-assume: ${{ inputs.use_lf_credentials && secrets.LF_AWS_DEPLOY_ROLE_ARN || format('arn:aws:iam::{0}:role/{1}', secrets.META_AWS_ACC_ID, secrets.META_AWS_DEPLOY_ROLE) }}
           aws-region: us-west-1
           role-duration-seconds: 7200
+
+      # Keep the initial action for validation/masking, then use a renewable
+      # process provider throughout the long deploy and subsequent runner checks.
+      - name: Enable renewable deployment credentials
+        run: uv run scripts/python/deploy_credentials.py configure
+        env:
+          OSDC_DEPLOY_ROLE_ARN: ${{ inputs.use_lf_credentials && secrets.LF_AWS_DEPLOY_ROLE_ARN || format('arn:aws:iam::{0}:role/{1}', secrets.META_AWS_ACC_ID, secrets.META_AWS_DEPLOY_ROLE) }}
+
+      - name: Verify renewable deployment credentials
+        run: aws sts get-caller-identity > /dev/null
 
       # Register QEMU binfmt handlers so `docker build --platform linux/arm64`
       # works on an amd64 runner. The base deploy builds image-cache-janitor

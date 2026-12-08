@@ -367,6 +367,7 @@ class TestSandboxDispatcher:
         assert len(deployments) == 1
         spec = deployments[0]["spec"]
         assert spec["strategy"]["rollingUpdate"] == {"maxUnavailable": 0, "maxSurge": 1}
+        assert spec["progressDeadlineSeconds"] >= 2400
         pod = spec["template"]["spec"]
         container = next(c for c in pod["containers"] if c["name"] == "dispatcher")
         env = {v["name"]: v.get("value") for v in container["env"]}
@@ -380,6 +381,7 @@ class TestSandboxDispatcher:
         ]
         context = container["securityContext"]
         assert context["capabilities"]["drop"] == ["ALL"]
+        assert not context["capabilities"].get("add")
         assert context["seccompProfile"]["type"] == "RuntimeDefault"
         assert context["runAsNonRoot"] is True
         assert context["runAsUser"] == 1000

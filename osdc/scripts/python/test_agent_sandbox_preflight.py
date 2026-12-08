@@ -79,6 +79,8 @@ os.execv({just!r}, [{just!r}, *sys.argv[1:]])
         "kubectl",
         common
         + f"""
+if os.environ.get('LIVE_SANDBOX_DEPLOYMENT') and sys.argv[1:3]==['get','namespace']:
+    print('namespace/ai-sandbox'); sys.exit(0)
 if sys.argv[1]=='kustomize':
     Path({str(renders)!r}).write_text(sys.argv[2])
     print(Path({str(manifest)!r}).read_text())
@@ -385,3 +387,32 @@ def test_stock_validator_uses_real_upstream_uv_project_from_empty_consumer(deplo
     )
     assert done.returncode == 0, done.stderr
     assert "PASS steady-refresh" in done.stdout
+
+
+def test_full_deploy_skips_configured_recycling_with_sandbox(deployment):
+    h = deployment
+    h["module"].mkdir(parents=True)
+    deploy = h["module"] / "deploy.sh"
+    deploy.write_text("#!/bin/sh\nexit 0\n")
+    deploy.chmod(0o755)
+    done = h["run"](
+        "deploy",
+        ALLOW_DEPLOY_STUBS="1",
+        clusters={
+            "test-cluster": {
+                "cluster_name": "test-cluster",
+                "region": "us-east-1",
+                "modules": ["agent-sandbox"],
+                "recycle_karpenter_nodes": True,
+            }
+        },
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Skipping automatic node recycling" in done.stdout
+    assert "recycle-nodes" not in h["calls"].read_text()
+
+
+def test_explicit_all_node_recycle_refuses_installed_sandbox(deployment):
+    done = deployment["run"]("recycle-nodes", ALLOW_DEPLOY_STUBS="1", LIVE_SANDBOX_DEPLOYMENT="1")
+    assert done.returncode != 0
+    assert "Refusing all-node recycling" in done.stderr

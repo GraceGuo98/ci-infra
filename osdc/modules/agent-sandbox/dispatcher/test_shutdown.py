@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -421,7 +422,7 @@ def test_coordinator_deadline_includes_close_and_watchdog(monkeypatch, outcome):
         assert closed == ["closed", "finished"]
     else:
         with pytest.raises(SystemExit, match="1"):
-            entrypoint._serve(server, lambda: True, 1, 0)
+            entrypoint._serve(server, iter([False, True]).__next__, 1, 0)
         assert closed == ["closed", "finished"]
 
 
@@ -648,8 +649,15 @@ def test_production_shutdown_budgets_and_probes(rendered, monkeypatch):
     assert container["lifecycle"]["preStop"]["exec"]["command"] == ["/bin/sh", "-c", f"kill -TERM 1; sleep {settle}"]
     assert drain >= tasks.kube.TASK_DEADLINE_S + 180
     assert pod["terminationGracePeriodSeconds"] >= drain + settle + 30
-    assert deployment["progressDeadlineSeconds"] >= 2 * pod["terminationGracePeriodSeconds"] + 300
-    assert "--timeout=85m" in (MODULE / "deploy.sh").read_text()
+    # No-progress deadline is reset by progress; it is not the total rollout time.
+    assert deployment["progressDeadlineSeconds"] >= drain + 120
+    watch = re.search(
+        r"rollout status deployment/sandbox-dispatcher[^\n]*--timeout=(\d+)([smh])(?:\s|$)",
+        (MODULE / "deploy.sh").read_text(),
+    )
+    assert watch
+    seconds = int(watch[1]) * {"s": 1, "m": 60, "h": 3600}[watch[2]]
+    assert seconds >= 2 * pod["terminationGracePeriodSeconds"] + 300
 
 
 @pytest.mark.parametrize("response_first", [False, True])
@@ -685,7 +693,7 @@ def test_abandon_preserves_pending_refusal_response():
 def test_audit_log_failure_abandons_pre_worker_slot(http_server, monkeypatch, wait):
     import builtins
 
-    def log(message):
+    def log(message, **kwargs):
         if "granted to" in message:
             raise OSError("log sink failed")
         builtins.print(message)
@@ -892,3 +900,86 @@ def test_real_sigterm_with_closed_stdout_still_drains_or_times_out(tmp_path, fin
             proc.wait(timeout=3)
             if client is not None:
                 client.join(4)
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_full_open_stdout_cannot_force_an_idle_or_completed_task_to_hard_exit(tmp_path, sync):
+    read_fd, write_fd = os.pipe()
+    env = {**os.environ, "PORT": "0", "DRAIN_TIMEOUT_SECONDS": "2", "DRAIN_SETTLE_SECONDS": ".1"}
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer, (tmp_path / "err").open("w+") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", BOOTSTRAP, str(MODULE / "dispatcher"), str(tmp_path)],
+            env=env,
+            stdout=writer,
+            stderr=log,
+        )
+        worker = None
+        replies = []
+        try:
+            wait_until(lambda: (tmp_path / "port").exists(), proc)
+            port = int((tmp_path / "port").read_text())
+            if sync:
+                worker = threading.Thread(target=lambda: replies.append(request(port, "/run", b"{}")))
+                worker.start()
+                wait_until(lambda: (tmp_path / "rpc.entered").exists(), proc)
+            else:
+                wait_until(lambda: request(port, "/readyz")[0] == 200, proc)
+            os.set_blocking(writer.fileno(), False)
+            try:
+                while True:
+                    os.write(writer.fileno(), b"x" * 4096)
+            except BlockingIOError:
+                pass
+            finally:
+                os.set_blocking(writer.fileno(), True)
+            proc.send_signal(signal.SIGTERM)
+            if sync:
+                (tmp_path / "rpc.release").touch()
+                worker.join(3)
+                assert not worker.is_alive()
+                assert replies[0][0] == 200
+            assert proc.wait(timeout=3) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+            reader.close()  # release any blocked diagnostic writer in failure cleanup
+            if worker:
+                worker.join(3)
+
+
+def test_real_startup_sigterm_never_starts_serving(tmp_path):
+    bootstrap = BOOTSTRAP.replace(
+        "http_api.manifests = lambda: {}",
+        'def manifests():\n    gate("startup")\n    return {}\nhttp_api.manifests = manifests',
+    ).replace(
+        "return httpd\nhttp_api.HTTPServerV6",
+        'original_serve = httpd.serve_forever\n    def serve(**kwargs):\n        (root / "served").touch()\n        original_serve(**kwargs)\n    httpd.serve_forever = serve\n    return httpd\nhttp_api.HTTPServerV6',
+    )
+    with (tmp_path / "log").open("w+") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", bootstrap, str(MODULE / "dispatcher"), str(tmp_path)],
+            env={**os.environ, "PORT": "0", "DRAIN_TIMEOUT_SECONDS": "1", "DRAIN_SETTLE_SECONDS": ".1"},
+            stdout=log,
+            stderr=log,
+        )
+        try:
+            wait_until(lambda: (tmp_path / "startup.entered").exists(), proc)
+            proc.send_signal(signal.SIGTERM)
+            (tmp_path / "startup.release").touch()
+            assert proc.wait(timeout=3) == 0
+            assert not (tmp_path / "served").exists()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+
+
+def test_expired_result_is_pruned_on_status_without_another_admission(monkeypatch):
+    tid = tasks.start_task("owner")
+    tasks._finish(tid, {"result": {}}, hold=True)
+    monkeypatch.setattr(tasks, "RESULT_RETENTION_S", -1)
+    assert tasks.status(tid, "owner") is not None  # still owned by its response
+    tasks.release(tid)
+    assert tasks.status(tid, "owner") is None
+    assert tid not in tasks._TASKS

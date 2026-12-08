@@ -59,7 +59,7 @@ def _quantity(value: str | int, units: dict[str, int]) -> int:
         raise ValueError(f"quantity must be a string or integer (quote decimals): {value!r}")
     text = str(value)
     match = QUANTITY.fullmatch(text)
-    if not match or (match[2] or "") not in units:
+    if len(text) > 100 or not match or (match[2] or "") not in units:
         raise ValueError(f"unsupported non-negative quantity: {value!r}")
     with localcontext() as context:
         context.prec = max(28, len(text) + 24)
@@ -222,11 +222,32 @@ def analyze(
             raise ValueError(f"missing {kind}/{name} in namespace {namespace}")
         return objects[kind, name]["spec"]
 
-    def pod(spec):
+    def pod(spec, *, producer=False):
+        if spec.get("serviceAccountName") == "sandbox-dispatcher" and not producer:
+            raise ValueError("additional dispatcher workload needs explicit task-capacity accounting")
         runtime = spec.get("runtimeClassName")
         if runtime and (runtime not in runtime_classes or runtime_classes[runtime].get("overhead")):
             raise ValueError(f"RuntimeClass/{runtime}: include the class without overhead or extend accounting")
         return pod_resources(spec)
+
+    # This single-pool model supports one declared task-producing identity. A
+    # differently labelled workload or a second RBAC identity must not disappear
+    # into infrastructure demand. External RBAC/live workloads remain outside this
+    # offline input, as do controller generations not present in the supplied render.
+    for (kind, name), doc in objects.items():
+        if kind == "Role":
+            creates_claims = any(
+                {"create", "*"}.intersection(rule.get("verbs", []))
+                and {"sandboxclaims", "*"}.intersection(rule.get("resources", []))
+                and {"extensions.agents.x-k8s.io", "*"}.intersection(rule.get("apiGroups", []))
+                for rule in doc.get("rules", [])
+            )
+            if creates_claims and name != "sandbox-dispatcher":
+                raise ValueError(f"Role/{name}: additional task producer needs explicit accounting")
+        if kind == "RoleBinding" and doc.get("roleRef", {}).get("name") == "sandbox-dispatcher":
+            expected = [{"kind": "ServiceAccount", "name": "sandbox-dispatcher", "namespace": namespace}]
+            if doc.get("roleRef", {}).get("kind") != "Role" or doc.get("subjects") != expected:
+                raise ValueError(f"RoleBinding/{name}: unsupported task-producing identity")
 
     quotas = {}
     deployments = {}
@@ -269,14 +290,13 @@ def analyze(
                 },
             )
         elif kind == "Deployment":
-            if (
-                name != "sandbox-dispatcher"
-                and doc.get("spec", {}).get("template", {}).get("metadata", {}).get("labels", {}).get("app")
-                == "sandbox-dispatcher"
+            if name != "sandbox-dispatcher" and (
+                spec.get("template", {}).get("metadata", {}).get("labels", {}).get("app") == "sandbox-dispatcher"
+                or spec.get("template", {}).get("spec", {}).get("serviceAccountName") == "sandbox-dispatcher"
             ):
                 raise ValueError(f"Deployment/{name}: additional dispatcher needs explicit task-capacity accounting")
             deployments[name] = (
-                pod(spec["template"]["spec"]),
+                pod(spec["template"]["spec"], producer=name == "sandbox-dispatcher"),
                 _count(spec.get("replicas", 1), "Deployment replicas"),
                 surge_count(spec),
             )

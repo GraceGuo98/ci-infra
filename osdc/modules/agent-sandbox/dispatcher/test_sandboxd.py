@@ -187,3 +187,21 @@ def _kwargs():
         "stderr_limit": 1,
         "rpc_timeout_s": 1,
     }
+
+
+def test_task_token_is_stable_across_rpc_and_output_calls(tmp_path, monkeypatch):
+    path = tmp_path / "token"
+    path.write_text("old")
+    monkeypatch.setattr(sandboxd, "TOKEN_PATH", path)
+    with sandboxd.task_token():
+        assert sandboxd.read_token() == "old"
+        path.write_text("new")
+        assert sandboxd.read_token() == "old"
+        with sandboxd.task_token():
+            assert sandboxd.read_token() == "new"
+        assert sandboxd.read_token() == "old"
+    assert sandboxd.read_token() == "new"
+    with pytest.raises(RuntimeError), sandboxd.task_token():
+        raise RuntimeError("execution failed")
+    path.write_text("next")
+    assert sandboxd.read_token() == "next"

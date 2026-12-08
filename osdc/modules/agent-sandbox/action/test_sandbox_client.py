@@ -298,7 +298,7 @@ def test_the_real_sleep_is_patchable(monkeypatch):
     slept = []
     monkeypatch.setattr(sandbox_client.time, "sleep", slept.append)
     clock = iter([0.0, 1.0, 2.0, 3.0, 4.0]).__next__
-    answers = iter([sandbox_client.urllib.error.HTTPError("http://d/run", 429, "busy", {}, None)])
+    answers = iter([sandbox_client.urllib.error.HTTPError("http://d/run", 429, "busy", {"Content-Length": "0"}, None)])
 
     class Opener:
         def open(self, request, timeout):
@@ -352,7 +352,7 @@ def test_the_backoff_is_bounded_by_the_budget():
 
     class Opener:
         def open(self, request, timeout):
-            raise sandbox_client.urllib.error.HTTPError(request.full_url, 429, "busy", {}, None)
+            raise sandbox_client.urllib.error.HTTPError(request.full_url, 429, "busy", {"Content-Length": "0"}, None)
 
     env = {"ACTIONS_ID_TOKEN_REQUEST_URL": "http://t/x", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "b"}
 
@@ -809,7 +809,17 @@ def test_no_wait_when_another_backoff_cannot_fit(monkeypatch, http_status):
 
 
 @pytest.mark.parametrize(
-    "frame", ["complete", "truncated", "oversized", "bad-length", "negative-length", "chunked", "truncated-chunked"]
+    "frame",
+    [
+        "complete",
+        "truncated",
+        "oversized",
+        "bad-length",
+        "negative-length",
+        "duplicate-length",
+        "chunked",
+        "truncated-chunked",
+    ],
 )
 def test_drain_retry_requires_a_complete_bounded_http_frame(monkeypatch, frame):
     monkeypatch.setattr(sandbox_client, "MAX_RESPONSE_BYTES", 64)
@@ -825,6 +835,8 @@ def test_drain_retry_requires_a_complete_bounded_http_frame(monkeypatch, frame):
     elif frame == "negative-length":
         length = "-1"
     headers = f"Content-Length: {length}\r\n".encode()
+    if frame == "duplicate-length":
+        headers += headers
     if frame in ("chunked", "truncated-chunked"):
         headers = b"Transfer-Encoding: chunked\r\n"
         body = f"{len(body):x}\r\n".encode() + body + b"\r\n" + (b"0\r\n\r\n" if frame == "chunked" else b"")
@@ -851,6 +863,32 @@ def test_drain_retry_requires_a_complete_bounded_http_frame(monkeypatch, frame):
     status, *_ = sandbox_client.call_run(
         Opener(), _TokenOpener(), _TOKEN_ENV, "http://d", {}, 30, sleep=lambda _: None, clock=lambda: 0
     )
-    valid = frame in ("complete", "chunked")
+    valid = frame == "complete"
     assert status == (200 if valid else 503)
     assert len(posts) == (2 if valid else 1)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("framing", ["no-length", "read-fails", "conflicting-encoding", "complete-invalid-json"])
+def test_refusal_framing_is_independent_of_json(status, framing):
+    raw = b"not-json" if framing == "complete-invalid-json" else b'{"code":"dispatcher_draining"}'
+    headers = {"Content-Length": str(len(raw))}
+    if framing == "no-length":
+        headers = {}
+    if framing == "conflicting-encoding":
+        headers["Transfer-Encoding"] = "chunked"
+
+    class Body(io.BytesIO):
+        def read(self, size):
+            if framing == "read-fails":
+                raise http.client.IncompleteRead(b"partial")
+            return super().read(size)
+
+    body = Body(raw)
+    payload, complete = sandbox_client._error_payload(
+        sandbox_client.urllib.error.HTTPError("http://d", status, "refused", headers, body)
+    )
+    assert body.closed
+    assert complete == (framing == "complete-invalid-json")
+    if framing == "complete-invalid-json":
+        assert payload == {}

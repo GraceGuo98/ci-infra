@@ -65,6 +65,14 @@ if [[ -z "$BEDROCK_DEFAULT_MODEL_ID" ]]; then
   exit 1
 fi
 
+# A wider grace period/new hook cannot retrofit existing legacy Pods. Refuse the
+# first live transition rather than presenting it as an ordinary lossless rollout.
+LIVE_DISPATCHER=$(kubectl get deployment sandbox-dispatcher -n "$NAMESPACE" --ignore-not-found -o name)
+if [[ -n "$LIVE_DISPATCHER" ]]; then
+  kubectl get pods -n "$NAMESPACE" -l app=sandbox-dispatcher -o json \
+    | uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/validate_upgrade.py"
+fi
+
 # --- Build + push the images (mirrors modules/zombie-cleanup) ---
 # Content-hash tag per image over its own inputs, so a code change deploys a new
 # immutable tag, an unchanged tree skips the build entirely, and editing one image does

@@ -177,8 +177,10 @@ def call_run(
                 status, raw = response.status, response.read(MAX_RUN_RESPONSE_BYTES + 1)
                 kind = response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as exc:
-            payload = _error_payload(exc)
-            if exc.code != 429 and not (exc.code == 503 and payload.get("code") == "dispatcher_draining"):
+            payload, complete = _error_payload(exc)
+            if not complete or (
+                exc.code != 429 and not (exc.code == 503 and payload.get("code") == "dispatcher_draining")
+            ):
                 return exc.code, payload, []
             last_status = exc.code
             remaining = deadline - clock()
@@ -210,18 +212,41 @@ def call_run(
         return status, payload, files
 
 
-def _error_payload(exc: urllib.error.HTTPError) -> dict:
+def _error_payload(exc: urllib.error.HTTPError) -> tuple[dict, bool]:
+    """Payload and independently verified refusal framing.
+
+    Only fixed-length, bounded responses qualify for automatic retry (including
+    429). urllib does not strictly validate every chunk delimiter, so chunked or
+    close-delimited refusals are returned to the caller without retrying. The
+    dispatcher itself always sends Content-Length. Invalid JSON is not a framing
+    failure: a complete 429 still proves refusal; 503 additionally needs its code.
+    """
     try:
         raw = exc.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            return {}
-        length = exc.headers.get("Content-Length") if exc.headers is not None else None
-        if length is not None and (not length.isascii() or not length.isdigit() or int(length) != len(raw)):
-            return {}  # bounded read(size) does not itself reject a truncated Content-Length
-        payload = json.loads(raw or b"{}")
+        headers = exc.headers or {}
+        length = headers.get("Content-Length")
+        lengths = (
+            headers.get_all("Content-Length", [])
+            if hasattr(headers, "get_all")
+            else ([length] if length is not None else [])
+        )
+        complete = (
+            len(lengths) == 1
+            and not headers.get("Transfer-Encoding")
+            and isinstance(length, str)
+            and length.isascii()
+            and length.isdigit()
+            and int(length) == len(raw) <= MAX_RESPONSE_BYTES
+        )
+        try:
+            payload = json.loads(raw or b"{}")
+        except ValueError:
+            payload = {}
+        return (payload if isinstance(payload, dict) else {}), bool(complete)
     except (OSError, ValueError, http.client.HTTPException):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+        return {}, False
+    finally:
+        exc.close()
 
 
 # Error keys that do not fail the step, by where they came from.

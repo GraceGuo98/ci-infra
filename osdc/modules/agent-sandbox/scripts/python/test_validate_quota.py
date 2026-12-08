@@ -586,3 +586,41 @@ def test_unmodeled_pool_identity_migrations_fail_closed(documents, tmp_path, cap
     assert code == 2
     assert "dedicated pool migration model" in out.err
     assert "PASS" not in out.out
+
+
+def test_unlabelled_second_dispatcher_service_account_is_not_infrastructure(documents):
+    import copy
+
+    other = copy.deepcopy(
+        next(d for d in documents if d["kind"] == "Deployment" and d["metadata"]["name"] == "sandbox-dispatcher")
+    )
+    other["metadata"]["name"] = "other-dispatcher"
+    other["spec"]["template"]["metadata"]["labels"]["app"] = "different"
+    with pytest.raises(ValueError, match="additional dispatcher"):
+        analyze([*documents, other])
+
+
+def test_quantity_input_size_is_bounded():
+    with pytest.raises(ValueError, match="unsupported"):
+        parse_bytes("0" * 101)
+
+
+@pytest.mark.parametrize("kind", ["Role", "RoleBinding"])
+def test_additional_task_producing_identity_fails_closed(documents, kind):
+    import copy
+
+    other = copy.deepcopy(
+        next(d for d in documents if d["kind"] == kind and d["metadata"]["name"] == "sandbox-dispatcher")
+    )
+    other["metadata"]["name"] = "second-producer"
+    if kind == "RoleBinding":
+        other["subjects"][0]["name"] = "different-account"
+    with pytest.raises(ValueError, match=r"task.produc"):
+        analyze([*documents, other])
+
+
+def test_cronjob_cannot_hide_an_additional_dispatcher_identity(documents):
+    cron = next(d for d in documents if d["kind"] == "CronJob")
+    cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["serviceAccountName"] = "sandbox-dispatcher"
+    with pytest.raises(ValueError, match="additional dispatcher workload"):
+        analyze(documents)

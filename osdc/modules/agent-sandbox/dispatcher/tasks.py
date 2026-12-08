@@ -85,6 +85,7 @@ def is_draining() -> bool:
         return _DRAINING
 
 
+@sandboxd.task_token()
 def _run_to_completion(
     task_id: str, grant, inputs: tuple[InputFile, ...] = ()
 ) -> tuple[dict, dict, list[outputs.OutputFile]]:
@@ -193,11 +194,15 @@ def _last_json_object(text: str) -> dict | None:
     return None
 
 
+def _owns_slot(task: dict) -> bool:
+    return task["state"] == "running" or bool(task.get("held") or task.get("response_pending"))
+
+
 def _running_locked() -> int:
     """Slots taken: tasks in flight, worker-held file memory and HTTP response ownership.
     Callers hold _TASKS_LOCK, which is not reentrant, so this cannot go through
     slots_in_use()."""
-    return sum(1 for t in _TASKS.values() if t["state"] == "running" or t.get("held") or t.get("response_pending"))
+    return sum(1 for t in _TASKS.values() if _owns_slot(t))
 
 
 def _prune_locked(now: float) -> None:
@@ -210,10 +215,7 @@ def _prune_locked(now: float) -> None:
     stale = [
         tid
         for tid, t in _TASKS.items()
-        if t["state"] == "done"
-        and not t.get("held")
-        and not t.get("response_pending")
-        and now - t["finished_at"] > RESULT_RETENTION_S
+        if t["state"] == "done" and not _owns_slot(t) and now - t["finished_at"] > RESULT_RETENTION_S
     ]
     for tid in stale:
         del _TASKS[tid]
@@ -315,6 +317,7 @@ def status(task_id: str, owner: str) -> dict | None:
     live entry.
     """
     with _TASKS_LOCK:
+        _prune_locked(time.monotonic())
         task = _TASKS.get(task_id)
         if task is None or task.get("owner") != owner or task["state"] == "abandoned":
             return None

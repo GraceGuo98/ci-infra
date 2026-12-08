@@ -32,8 +32,8 @@ import os
 import signal
 import threading
 import time
-from contextlib import suppress
 
+import diagnostics
 import http_api
 import kube
 import tasks
@@ -69,12 +69,8 @@ def _force_exit(remaining: int | None) -> None:
 
 
 def _diagnostic(message: str) -> None:
-    """A closed logging pipe must not abandon admitted daemon work during drain.
-
-    Blocking output remains bounded by the independent watchdog once drain begins.
-    """
-    with suppress(OSError):
-        print(message, flush=True)
+    """Diagnostic backpressure must not stall drain or HTTP result delivery."""
+    diagnostics.emit(message)
 
 
 class _Watchdog:
@@ -131,12 +127,16 @@ def _serve(server, requested, timeout: float, settle: float) -> None:
 
 
 def _coordinate(server, requested, timeout: float, settle: float, watchdog: _Watchdog) -> None:
-    serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL_S}, daemon=True)
-    serving.start()
-    while not requested():
-        if not serving.is_alive():
-            raise RuntimeError("HTTP serving thread stopped unexpectedly")
-        time.sleep(POLL_S)
+    serving = None
+    # A stop already recorded during startup must close admission without opening
+    # the serving loop. Still drain any ownership established before this entry.
+    if not requested():
+        serving = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": POLL_S}, daemon=True)
+        serving.start()
+        while not requested():
+            if not serving.is_alive():
+                raise RuntimeError("HTTP serving thread stopped unexpectedly")
+            time.sleep(POLL_S)
 
     started = time.monotonic()
     deadline = started + timeout
@@ -144,15 +144,19 @@ def _coordinate(server, requested, timeout: float, settle: float, watchdog: _Wat
     tasks.begin_draining()
     _diagnostic(f"[sandbox-dispatcher] draining; deadline in {timeout:g}s")
     while True:
-        watchdog.remaining = tasks.slots_in_use()
+        # Admission is now closed atomically. Once zero is observed it cannot
+        # rise again; retained results need not be rescanned during settle.
+        if watchdog.remaining != 0:
+            watchdog.remaining = tasks.slots_in_use()
         now = time.monotonic()
         if now >= deadline:
             _force_exit(watchdog.remaining)
         if watchdog.remaining == 0 and now - started >= settle:
             break
         time.sleep(min(POLL_S, deadline - now))
-    server.shutdown()
-    serving.join(max(0, deadline - time.monotonic()))
+    if serving is not None:
+        server.shutdown()
+        serving.join(max(0, deadline - time.monotonic()))
     # The watchdog still covers the close/join path, including a late deadline race.
     if time.monotonic() >= deadline:
         _force_exit(watchdog.remaining)
@@ -172,9 +176,8 @@ def main() -> None:
     try:
         loaded = http_api.manifests()
         server = http_api.HTTPServerV6(("::", PORT), http_api.Handler)
-        print(
-            f"[sandbox-dispatcher] listening on [::]:{server.server_port}, namespace={kube.NAMESPACE}, manifests={sorted(loaded)}",
-            flush=True,
+        _diagnostic(
+            f"[sandbox-dispatcher] listening on [::]:{server.server_port}, namespace={kube.NAMESPACE}, manifests={sorted(loaded)}"
         )
         _serve(server, lambda: stopping, timeout, settle)
     finally:
