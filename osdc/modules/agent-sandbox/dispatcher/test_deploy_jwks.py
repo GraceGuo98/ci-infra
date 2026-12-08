@@ -77,7 +77,8 @@ def test_a_failed_fetch_with_keys_in_place_warns_and_continues(tmp_path, failure
     ("existing", "why"),
     [
         (keys(age_s=25 * 3600), "past the 24h limit"),
-        (keys(age_s=23.5 * 3600), "expiring within the hour"),
+        (keys(age_s=23.5 * 3600), "expiring within two hours"),
+        (keys(age_s=22.5 * 3600), "expiring within two hours"),
         (keys(age_s=-3600), "in the future"),
         (keys(key_list=()), "no keys"),
         (json.dumps({"jwks": {"keys": [{"kid": "k"}]}}), "no fetched_at"),
@@ -85,7 +86,17 @@ def test_a_failed_fetch_with_keys_in_place_warns_and_continues(tmp_path, failure
         ("[1]", "not a JSON object"),
         ("{not json", "not valid JSON"),
     ],
-    ids=["stale", "nearly-stale", "future", "empty-set", "no-timestamp", "bool-timestamp", "list", "garbage"],
+    ids=[
+        "stale",
+        "nearly-stale",
+        "rollout-headroom",
+        "future",
+        "empty-set",
+        "no-timestamp",
+        "bool-timestamp",
+        "list",
+        "garbage",
+    ],
 )
 def test_a_failed_fetch_with_unusable_keys_stops_the_deploy(tmp_path, existing, why):
     done = run_block(tmp_path, fake_wait="1", fake_keys=existing)
@@ -111,14 +122,14 @@ def test_an_unreadable_configmap_is_not_mistaken_for_either_case(tmp_path):
 
 def test_a_recorded_key_problem_fails_the_deploy_after_every_cluster_change():
     """The exit comes after the prune, the IRSA revocation, the git-proxy restart and the
-    rollout checks: an earlier exit skipped the restart, and a re-run then read the new
+    before rollout checks: an earlier exit skipped the restart, and a re-run then read the new
     config as unchanged and never restarted git-proxy."""
     text = DEPLOY_SH.read_text()
     exit_at = text.index('if [[ -n "$GIT_PROXY_RESTART_FAILED$JWKS_FATAL" ]]; then\n  exit 1')
     assert text.index("# --- Prune objects") < exit_at
     assert text.index("# --- Revoke the sandbox's own AWS identity") < exit_at
     assert text.index("kubectl rollout restart deployment/git-proxy") < exit_at
-    assert text.rindex("kubectl rollout status") < exit_at < text.index('"[agent-sandbox] Deployed.')
+    assert exit_at < text.index("kubectl rollout status") < text.index('"[agent-sandbox] Deployed.')
 
 
 def test_the_git_proxy_restart_runs_before_anything_that_can_fail_the_deploy():
@@ -129,6 +140,33 @@ def test_the_git_proxy_restart_runs_before_anything_that_can_fail_the_deploy():
     assert text.index("| kubectl_apply_if_changed -f -") < restart
     assert restart < text.index("# --- Populate the OIDC signing keys")
     assert restart < text.index("kubectl rollout status")
+
+
+@pytest.mark.parametrize("problem", ["JWKS_FATAL", "GIT_PROXY_RESTART_FAILED", ""])
+def test_known_fatal_error_skips_long_rollout_watches(tmp_path, problem):
+    marker = tmp_path / "watches"
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$WATCH_LOG"\n')
+    kubectl.chmod(0o755)
+    text = DEPLOY_SH.read_text()
+    block = text[text.index("# A signing-key problem") : text.index('echo "[agent-sandbox] Deployed.')]
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "WATCH_LOG": str(marker),
+        "NAMESPACE": "ai-sandbox",
+        "JWKS_FATAL": "",
+        "GIT_PROXY_RESTART_FAILED": "",
+    }
+    if problem:
+        env[problem] = "known failure"
+    done = subprocess.run(["bash", "-euc", block], env=env, capture_output=True, text=True, timeout=5)
+    assert done.returncode == (1 if problem else 0)
+    if problem:
+        assert not marker.exists()
+        assert "known failure" in done.stderr
+    else:
+        assert len(marker.read_text().splitlines()) == 4
 
 
 def test_the_block_itself_never_exits(tmp_path):

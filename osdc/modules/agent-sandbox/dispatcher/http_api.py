@@ -2,6 +2,7 @@
 
 Endpoints:
   GET  /healthz      -> {"status": "ok"}
+  GET  /readyz       -> 200 while admitting tasks, 503 while draining
   POST /run          -> body {"manifest"?,"repo"?,"ref"?,"pr"?,"base"?,"task"?,"wait"?}
                         as JSON, or as multipart/form-data: that JSON as a part named
                         `request`, then one part named `file` per input file, which the
@@ -47,6 +48,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import authorize
+import diagnostics
 import harness
 import manifest
 import multipart
@@ -142,10 +144,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self) -> None:
+        if self.path == "/readyz":
+            draining = tasks.is_draining()
+            self._send(503 if draining else 200, {"status": "draining" if draining else "ready"})
+            return
         if self.path == "/healthz":
             # in_flight/capacity are here because a 429 is otherwise indistinguishable
             # from a wedged dispatcher: this says which one it is without kubectl.
@@ -293,13 +301,23 @@ class Handler(BaseHTTPRequestHandler):
         claims = oidc.verify(oidc.bearer_token(header))
         return authorize.authorize(claims, spec, manifests())
 
-    def _refuse(self, code: int, error: str) -> None:
+    def _refuse(self, code: int, error: str, *, discard: bool = True, error_code: str = "") -> None:
         """Answer an error before the task starts. The rest of a multipart body is read
         and dropped first: a client sends its whole body before it reads the response,
-        so answering mid-upload would reach it as a broken pipe instead of this answer."""
-        if self._body is not None and not self._body.discard():
+        so answering mid-upload could reach it as a broken pipe instead of this answer.
+        Drain refusals use discard=False to answer immediately and close: an unread
+        upload must not hold shutdown open. A streaming client may see a closed socket.
+        """
+        if not discard or (self._body is not None and not self._body.discard()):
             self.close_connection = True  # unread bytes would be read as the next request
-        self._send(code, {"error": error})
+        payload = {"error": error}
+        if error_code:
+            payload["code"] = error_code
+        self._send(code, payload)
+
+    def _refuse_draining(self) -> None:
+        """Stable retry contract: this request has not been admitted."""
+        self._refuse(503, "dispatcher is draining", discard=False, error_code="dispatcher_draining")
 
     def _respond(self, envelope: dict, files) -> None:
         """The finished task's response, multipart when the caller asked for it. A client
@@ -376,6 +394,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/run":
             self._send(404, {"error": "not found"})
             return
+        if tasks.is_draining():
+            # Do not wait for a caller's unread body during shutdown. The connection
+            # must close so those bytes can never become another HTTP request.
+            self._refuse_draining()
+            return
         try:
             spec = self._read_spec()
         except multipart.TooLarge as exc:
@@ -425,32 +448,54 @@ class Handler(BaseHTTPRequestHandler):
             self._refuse(413, f"input files total more than {limits.max_total_bytes} bytes")
             return
 
-        task_id = tasks.start_task(grant.owner)
+        try:
+            task_id = tasks.start_task(grant.owner, response_pending=True)
+        except tasks.DrainingError:
+            # The atomic admission check also covers a drain starting after parsing.
+            self._refuse_draining()
+            return
+        except tasks.TaskIdUnavailable as exc:
+            self._refuse(503, str(exc), discard=False)
+            return
         if task_id is None:
             self._refuse(429, f"at capacity: {tasks.MAX_CONCURRENT_TASKS} tasks in flight")
             return
 
-        # Read only now, with a slot held: the files sit in memory until they are written
-        # to the pod and the response is sent, so the slot count is what bounds that
-        # memory across callers. A refused upload keeps its slot until it has been
-        # answered, which is after the files it read are gone.
+        self._run_admitted(task_id, spec, grant)
+
+    def _run_admitted(self, task_id: str, spec: dict, grant) -> None:
+        """Own HTTP's reservation through upload, audit logging and response delivery.
+
+        The worker has separate ownership. Either side may finish first; neither may
+        release the other's claim on the slot. Before handoff, every failure abandons
+        execution, including an audit-log exception.
+        """
+        self._task_started = False
+        try:
+            self._execute_admitted(task_id, spec, grant)
+        finally:
+            if not self._task_started:
+                tasks.abandon(task_id)
+            tasks.release_response(task_id)
+
+    def _execute_admitted(self, task_id: str, spec: dict, grant) -> None:
         inputs: tuple[tasks.InputFile, ...] = ()
         refusal = None
         try:
             if self._body is not None:
-                inputs = self._read_inputs(limits)
+                inputs = self._read_inputs(grant.input_limits)
         except ValueError as exc:
-            refusal = (413 if isinstance(exc, multipart.TooLarge) else 400, str(exc))
+            refusal = (413 if isinstance(exc, multipart.TooLarge) else 400, str(exc), True)
         except OSError:  # the client went away mid-upload
-            refusal = (0, "")
+            refusal = (None, "", False)
+        except Exception:
+            refusal = (503, "input upload failed", False)
         if refusal is not None:  # outside the handler, where no traceback holds the files
-            try:
-                if refusal[0]:
-                    self._refuse(*refusal)
-                else:
-                    self.close_connection = True
-            finally:  # a client gone while it is being answered must not keep the slot
-                tasks.abandon(task_id)
+            code, message, discard = refusal
+            if code is not None:
+                self._refuse(code, message, discard=discard)
+            else:
+                self.close_connection = True
             return
 
         # One line per admitted task, so who dispatched what is answerable from the pod
@@ -458,12 +503,19 @@ class Handler(BaseHTTPRequestHandler):
         # are recorded by digest, which is what a caller can check its own copies against.
         files = "".join(f"; input {f.name} {len(f.data)} bytes sha256:{f.sha256}" for f in inputs)
         args = f"; harness_args {json.dumps(list(grant.harness_args))}" if grant.harness_args else ""
-        print(
+        if not diagnostics.audit(
             f"[sandbox-dispatcher] task {task_id} granted to {grant.caller} under "
-            f"{grant.manifest or 'no manifest'} ({grant.workflow_ref or 'no workflow'}){files}{args}"
-        )
+            f"{grant.manifest or 'no manifest'} ({grant.workflow_ref or 'no workflow'}){files}{args}",
+            cancelled=tasks.is_draining,
+        ):
+            if tasks.is_draining():
+                self._refuse_draining()
+                return
+            self._refuse(503, "required admission audit unavailable", discard=False)
+            return
 
         if spec.get("wait", True):
+            self._task_started = True
             try:
                 envelope, files = tasks.run_and_record(task_id, grant, inputs, hold=True)
                 del inputs
@@ -477,14 +529,26 @@ class Handler(BaseHTTPRequestHandler):
         # holds the files: the worker gives the slot back only after it has dropped them.
         handed_over = [inputs]
         del inputs
-        tasks.run_in_background(task_id, grant, handed_over)
+        try:
+            tasks.run_in_background(task_id, grant, handed_over)
+        except Exception:
+            self._send(503, {"error": "unable to start task worker"})
+            return
+        self._task_started = True
         self._send(202, {"task_id": task_id, "state": "running"})
 
     def log_message(self, fmt: str, *args) -> None:
-        print(f"[sandbox-dispatcher] {fmt % args}")
+        # BaseHTTPRequestHandler logs before writing the status line. A failed
+        # diagnostic pipe must not prevent delivery of an already completed result.
+        # The separate pre-execution task audit retains its existing failure policy.
+        diagnostics.emit(f"[sandbox-dispatcher] {fmt % args}")
 
 
 class HTTPServerV6(ThreadingHTTPServer):
+    # A partial request or a blocked client must not make server_close() join request
+    # threads after the drain deadline. Admitted tasks are tracked by tasks' slots.
+    daemon_threads = True
+    block_on_close = False
     # OSDC EKS is IPv6-only: the pod IP (and the readiness probe / Service target) are
     # IPv6, so the listener must bind :: — a default AF_INET server binds 0.0.0.0 and
     # is unreachable on this cluster.

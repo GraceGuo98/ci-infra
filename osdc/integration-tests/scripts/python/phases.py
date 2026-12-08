@@ -343,10 +343,17 @@ def generate_workflow(
     ecr_pull_sha: str = "",
     region: str = "",
     network_policy: bool = False,
+    sandbox_action_ref: str | None = None,
 ) -> str:
     """Generate the integration test workflow from template."""
     template_path = upstream_dir / "integration-tests" / "workflows" / "integration-test.yaml.tpl"
     content = template_path.read_text()
+    action = sandbox_action_ref or "pytorch/ci-infra/osdc/modules/agent-sandbox/action@main"
+    if sandbox_action_ref and not re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/osdc/modules/agent-sandbox/action@[a-f0-9]{40}", sandbox_action_ref
+    ):
+        raise ValueError("candidate sandbox action must name an explicitly trusted repository and immutable commit SHA")
+    content = content.replace("{{SANDBOX_ACTION}}", action)
 
     content = content.replace("{{PREFIX}}", prefix)
     content = content.replace("{{RUNNER_GROUP}}", runner_group)

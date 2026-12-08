@@ -23,9 +23,9 @@
 set dotenv-load := true
 set shell := ["mise", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 
-ROOT := justfile_directory()
+ROOT := env_var_or_default("OSDC_ROOT", justfile_directory())
 UPSTREAM := env_var_or_default("OSDC_UPSTREAM", ROOT)
-CLUSTERS_YAML := ROOT / "clusters.yaml"
+CLUSTERS_YAML := env_var_or_default("CLUSTERS_YAML", ROOT / "clusters.yaml")
 SCRIPTS := UPSTREAM / "scripts"
 CFG := SCRIPTS / "cluster-config.py"
 
@@ -202,7 +202,9 @@ deploy cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
-    CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
+    CNAME=$(uv run "{{CFG}}" "$CLUSTER" cluster_name)
+    # Discover once, but do not run custom checks until the user confirms.
+    MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
     SECONDS=0
 
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -210,7 +212,7 @@ deploy cluster:
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
     echo "Modules:"
-    uv run {{CFG}} "$CLUSTER" modules | sed 's/^/  - /'
+    printf '%s\n' "$MODULES" | sed '/^$/d; s/^/  - /'
     echo ""
     CONFIRM="${OSDC_CONFIRM:-ask}"
     if [ "$CONFIRM" = "yes" ]; then
@@ -224,6 +226,14 @@ deploy cluster:
         [[ $REPLY =~ ^[Yy]$ ]] || { echo "Cancelled."; exit 1; }
     fi
 
+    # Select the target before the online pre-mutation barrier.
+    just kubeconfig "$CLUSTER" || echo "Initial target context unavailable; audit may be deferred until EKS exists." >&2
+
+    if [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
+        just _agent-sandbox-drain-check "$CLUSTER" full
+        export OSDC_SANDBOX_MAINTENANCE_HELD=1
+    fi
+
     # Deploy audit logging (after confirmation to avoid orphaned "started" entries)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
     DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy")
@@ -231,12 +241,22 @@ deploy cluster:
 
     just deploy-base "$CLUSTER"
 
-    for module in $(uv run {{CFG}} "$CLUSTER" modules); do
-        just deploy-module "$CLUSTER" "$module"
+    MODULE_ARRAY=()
+    while IFS= read -r module; do
+        if [[ -n "$module" ]]; then MODULE_ARRAY+=("$module"); fi
+    done <<< "$MODULES"
+    # Subcommands keep the operator's stdin, never the remaining module names.
+    for module in "${MODULE_ARRAY[@]:-}"; do
+        [[ -n "$module" ]] || continue
+        OSDC_SELECTED_MODULES="$MODULES" just deploy-module "$CLUSTER" "$module"
     done
 
     # Recycle Karpenter nodes if configured (e.g., staging — ensures fresh userData/AMI)
     RECYCLE=$(uv run {{CFG}} "$CLUSTER" recycle_karpenter_nodes false)
+    if [ "$RECYCLE" = "true" ] && [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
+        echo "Skipping automatic node recycling: agent-sandbox tasks and their callers require coordinated maintenance."
+        RECYCLE=false
+    fi
     if [ "$RECYCLE" = "true" ]; then
         echo ""
         echo "── Recycling Karpenter nodes (recycle_karpenter_nodes=true) ──"
@@ -326,6 +346,18 @@ deploy-base cluster:
         echo "  just bootstrap ${CLUSTER}"
         echo ""
         exit 1
+    fi
+
+    just kubeconfig "$CLUSTER" || echo "Initial target context unavailable; audit may be deferred until EKS exists." >&2
+
+    # Direct base-only updates must use the same pre-mutation sandbox barrier as
+    # full deployment. They intentionally leave admission paused until the module
+    # deployment completes; no caller/proxy dependency is recycled underneath tasks.
+    if [[ "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" != "1" ]]; then
+        BASE_MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
+        if [[ $'\n'"$BASE_MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
+            just _agent-sandbox-drain-check "$CLUSTER" full
+        fi
     fi
 
     # Deploy audit logging (after preflight to avoid orphaned "started" entries)
@@ -440,17 +472,21 @@ deploy-module cluster module force="":
     fi
     CLUSTER="{{cluster}}"
     MODULE="{{module}}"
-    REGION=$(uv run {{CFG}} "$CLUSTER" region)
-    CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
-
-    # Ensure kubectl is configured for the target cluster
-    just kubeconfig "$CLUSTER"
+    export OSDC_CLUSTER="$CLUSTER"
+    REGION=$(uv run "{{CFG}}" "$CLUSTER" region)
+    CNAME=$(uv run "{{CFG}}" "$CLUSTER" cluster_name)
 
     echo ""
     echo "━━━ MODULE: $MODULE ━━━"
 
-    # Check module is enabled for this cluster
-    if ! uv run {{CFG}} "$CLUSTER" has-module "$MODULE"; then
+    # A failed query is an error, not proof that a module is disabled. Full
+    # deploy also detects drift from the exact list it checked before mutations.
+    CURRENT_MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
+    if [[ -n "${OSDC_SELECTED_MODULES+x}" && "$CURRENT_MODULES" != "$OSDC_SELECTED_MODULES" ]]; then
+        echo "ERROR: selected modules changed after preflight; refusing partial deployment." >&2
+        exit 1
+    fi
+    if [[ $'\n'"$CURRENT_MODULES"$'\n' != *$'\n'"$MODULE"$'\n'* ]]; then
         echo "Module '$MODULE' is not enabled for cluster '$CLUSTER'. Skipping."
         exit 0
     fi
@@ -463,6 +499,13 @@ deploy-module cluster module force="":
     else
         echo "Error: module '$MODULE' not found in modules/ or upstream."
         exit 1
+    fi
+
+    # Configure the target only after the offline gate, before any cluster operation.
+    just kubeconfig "$CLUSTER"
+
+    if [[ "$MODULE" == "agent-sandbox" && "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" != "1" ]]; then
+        just _agent-sandbox-drain-check "$CLUSTER"
     fi
 
     # Deploy audit logging — record start (command-level + module-level)
@@ -865,6 +908,14 @@ recycle-nodes cluster:
 
     # Ensure kubectl is configured for the target cluster
     just kubeconfig "$CLUSTER"
+
+    # Neither rollout status nor old dispatcher deletion proves that task Pods
+    # or their runner callers are finished. No unguarded all-node deletion here.
+    SANDBOX_NAMESPACE=$(kubectl get namespace ai-sandbox --ignore-not-found -o name)
+    if [[ -n "$SANDBOX_NAMESPACE" ]]; then
+        echo "Refusing all-node recycling while the ai-sandbox namespace exists; use a coordinated maintenance procedure." >&2
+        exit 1
+    fi
 
     echo "Recycling all Karpenter nodes for $CLUSTER ($CNAME)..."
 
@@ -1968,6 +2019,32 @@ _configure-harbor-projects:
 # TESTING
 # ============================================================================
 
+# Operator-owned drain barrier, independent of shared capacity admission.
+[private]
+_agent-sandbox-drain-check cluster kind='module':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{UPSTREAM}}/scripts/mise-activate.sh"
+    MODULE_DIR="{{ROOT}}/modules/agent-sandbox"
+    [[ -d "$MODULE_DIR" ]] || MODULE_DIR="{{UPSTREAM}}/modules/agent-sandbox"
+    [[ -f "$MODULE_DIR/scripts/python/drain_gate.py" ]] || exit 0
+    FLAGS=()
+    if [[ "{{kind}}" == "full" ]]; then
+        CNAME=$(uv run "{{CFG}}" "{{cluster}}" cluster_name)
+        REGION=$(uv run "{{CFG}}" "{{cluster}}" region)
+        FLAGS+=(--cluster-name "$CNAME" --region "$REGION")
+    fi
+    uv run --project "{{UPSTREAM}}" "$MODULE_DIR/scripts/python/drain_gate.py" check "${FLAGS[@]}"
+
+# Paused producers, existing synchronous client left running, dispatcher only.
+rehearse-agent-sandbox-drain cluster:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "{{UPSTREAM}}/scripts/mise-activate.sh"
+    export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
+    just kubeconfig "{{cluster}}"
+    uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/modules/agent-sandbox/scripts/python/drain_gate.py" rehearse
+
 # Run all tests across the project
 test:
     #!/usr/bin/env bash
@@ -2222,7 +2299,7 @@ build-agent-sandbox-ami cluster *args:
     echo ""
     echo "Built. The ai-sandbox fleet picks it up on the next node launch;"
     echo "existing nodes keep their current AMI until they are recycled:"
-    echo "    just recycle-nodes $CLUSTER"
+    echo "Use the coordinated agent-sandbox maintenance procedure in modules/agent-sandbox/README.md; do not recycle active task or caller nodes."
 
 # Bake the Windows GPU AMI in a region of the current AWS account; set the printed ID as windows.ami_id
 bake-windows-ami region *args:

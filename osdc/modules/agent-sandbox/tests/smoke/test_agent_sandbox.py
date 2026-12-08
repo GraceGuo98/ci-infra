@@ -362,6 +362,31 @@ class TestSandboxDispatcher:
     def test_dispatcher_ready(self, all_deployments: dict) -> None:
         assert_deployment_ready(all_deployments, NAMESPACE, "sandbox-dispatcher")
 
+    def test_dispatcher_shutdown_and_security_spec(self, all_deployments: dict) -> None:
+        deployments = filter_deployments(all_deployments, namespace=NAMESPACE, name="sandbox-dispatcher")
+        assert len(deployments) == 1
+        spec = deployments[0]["spec"]
+        assert spec["strategy"]["rollingUpdate"] == {"maxUnavailable": 0, "maxSurge": 1}
+        assert spec["progressDeadlineSeconds"] >= 2400
+        pod = spec["template"]["spec"]
+        container = next(c for c in pod["containers"] if c["name"] == "dispatcher")
+        env = {v["name"]: v.get("value") for v in container["env"]}
+        drain, settle = int(env["DRAIN_TIMEOUT_SECONDS"]), int(env["DRAIN_SETTLE_SECONDS"])
+        assert 0 <= settle < drain < pod["terminationGracePeriodSeconds"]
+        assert container["readinessProbe"]["httpGet"]["path"] == "/readyz"
+        assert container["lifecycle"]["preStop"]["exec"]["command"] == [
+            "/bin/sh",
+            "-c",
+            f"kill -TERM 1; sleep {settle}",
+        ]
+        context = container["securityContext"]
+        assert context["capabilities"]["drop"] == ["ALL"]
+        assert not context["capabilities"].get("add")
+        assert context["seccompProfile"]["type"] == "RuntimeDefault"
+        assert context["runAsNonRoot"] is True
+        assert context["runAsUser"] == 1000
+        assert context["allowPrivilegeEscalation"] is False
+
     def test_service_keeps_the_sandbox_agent_name(self, all_services: dict) -> None:
         """sandbox-agent.ai-sandbox.svc:8080 is the address arc-runners and the canary
         already use; the dispatcher answers there now."""

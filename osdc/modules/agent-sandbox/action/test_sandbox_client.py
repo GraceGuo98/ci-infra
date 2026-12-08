@@ -5,6 +5,8 @@ from __future__ import annotations
 import email.parser
 import email.policy
 import hashlib
+import http.client
+import io
 import json
 import threading
 import urllib.request
@@ -222,6 +224,27 @@ def test_429_is_retried_then_succeeds(fake, tmp_path, monkeypatch):
     assert [r[0] for r in fake["requests"]].count("token") == 2, "a fresh token per attempt"
 
 
+def test_explicit_unadmitted_drain_refusal_is_retried(fake, tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_client.time, "sleep", lambda _: None)
+    fake["run"] = [(503, {"error": "draining", "code": "dispatcher_draining"}), (200, envelope())]
+    assert run(env_for(fake, tmp_path)) == 0
+    assert [r[0] for r in fake["requests"]].count("run") == 2
+    assert [r[0] for r in fake["requests"]].count("token") == 2
+
+
+@pytest.mark.parametrize("payload", [{"error": "unavailable"}, {"code": "worker_failed"}])
+def test_generic_503_is_not_retried(fake, tmp_path, payload):
+    fake["run"] = [(503, payload), (200, envelope())]
+    assert run(env_for(fake, tmp_path)) == 1
+    assert [r[0] for r in fake["requests"]].count("run") == 1
+
+
+def test_drain_refusal_uses_existing_retry_budget(fake, tmp_path):
+    fake["run"] = [(503, {"code": "dispatcher_draining"})]
+    assert run(env_for(fake, tmp_path, max_wait="0")) == 1
+    assert [r[0] for r in fake["requests"]].count("run") == 1
+
+
 def test_429_gives_up_when_the_budget_is_spent(fake, tmp_path, capsys):
     fake["run"] = [(429, {"error": "at capacity"})]
     assert run(env_for(fake, tmp_path, max_wait="0")) == 1
@@ -235,7 +258,8 @@ def test_429_gives_up_when_the_budget_is_spent(fake, tmp_path, capsys):
     [([0.0, 1.0, 30.0], 1), ([0.0, 1.0, 29.0, 30.0], 2)],
     ids=["expired-while-sleeping", "expired-while-minting"],
 )
-def test_no_retry_is_sent_after_the_budget_expires(clock_values, mints):
+@pytest.mark.parametrize("http_status", [429, 503])
+def test_no_retry_is_sent_after_the_budget_expires(clock_values, mints, http_status):
     """Sleeping out the remainder (or waiting on a slow token mint) and then posting
     anyway would admit a task past the budget the caller set. A budget spent by the
     sleep also mints no token: that request can take its whole timeout, and its failure
@@ -243,21 +267,27 @@ def test_no_retry_is_sent_after_the_budget_expires(clock_values, mints):
     clock = iter(clock_values).__next__
     posts = []
     tokens = []
+    payload = {"error": "refused", "code": "dispatcher_draining"}
+    body = json.dumps(payload).encode()
 
     class Opener:
         def open(self, request, timeout):
             posts.append(request.full_url)
-            raise sandbox_client.urllib.error.HTTPError(request.full_url, 429, "busy", {}, None)
+            raise sandbox_client.urllib.error.HTTPError(
+                request.full_url, http_status, "busy", {"Content-Length": str(len(body))}, io.BytesIO(body)
+            )
 
     class CountingTokenOpener(_TokenOpener):
         def open(self, request, timeout):
             tokens.append(request.full_url)
             return super().open(request, timeout)
 
-    status, *_ = sandbox_client.call_run(
+    status, answer, files = sandbox_client.call_run(
         Opener(), CountingTokenOpener(), _TOKEN_ENV, "http://d", {}, 30, sleep=lambda s: None, clock=clock
     )
-    assert status == 429
+    assert status == http_status
+    assert answer == payload
+    assert files == []
     assert len(posts) == 1
     assert len(tokens) == mints
 
@@ -268,7 +298,7 @@ def test_the_real_sleep_is_patchable(monkeypatch):
     slept = []
     monkeypatch.setattr(sandbox_client.time, "sleep", slept.append)
     clock = iter([0.0, 1.0, 2.0, 3.0, 4.0]).__next__
-    answers = iter([sandbox_client.urllib.error.HTTPError("http://d/run", 429, "busy", {}, None)])
+    answers = iter([sandbox_client.urllib.error.HTTPError("http://d/run", 429, "busy", {"Content-Length": "0"}, None)])
 
     class Opener:
         def open(self, request, timeout):
@@ -315,14 +345,14 @@ _TOKEN_ENV = {"ACTIONS_ID_TOKEN_REQUEST_URL": "http://t/x", "ACTIONS_ID_TOKEN_RE
 
 
 def test_the_backoff_is_bounded_by_the_budget():
-    # start, first 429, before the second mint, after it, second 429, before the third
-    # mint (past the budget, so the call ends): two requests, the last wait capped at 0.5 s.
+    # Two requests; the second refusal leaves only .5s, which cannot fit another
+    # backoff. Return immediately rather than sleeping solely to delay the failure.
     clock = iter([0.0, 1.0, 2.0, 29.0, 29.5, 31.0]).__next__
     slept = []
 
     class Opener:
         def open(self, request, timeout):
-            raise sandbox_client.urllib.error.HTTPError(request.full_url, 429, "busy", {}, None)
+            raise sandbox_client.urllib.error.HTTPError(request.full_url, 429, "busy", {"Content-Length": "0"}, None)
 
     env = {"ACTIONS_ID_TOKEN_REQUEST_URL": "http://t/x", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "b"}
 
@@ -344,8 +374,8 @@ def test_the_backoff_is_bounded_by_the_budget():
         Opener(), TokenOpener(), env, "http://d", {}, 30, sleep=slept.append, clock=clock
     )
     assert status == 429
-    assert all(s <= 30 for s in slept)
-    assert slept[-1] <= 1.0, "the last wait is capped by what is left of the budget"
+    assert len(slept) == 1
+    assert 0 < slept[0] < 30
 
 
 @pytest.mark.parametrize("code", [400, 401, 403, 500])
@@ -746,3 +776,129 @@ def test_blank_harness_args_send_nothing():
 def test_backslash_line_continuations_join_like_a_shell():
     body = sandbox_client.build_body({**_BODY_ENV, "INPUT_HARNESS_ARGS": "--effort high \\\n  --max-turns 60\n"})
     assert body["harness_args"] == ["--effort", "high", "--max-turns", "60"]
+
+
+@pytest.mark.parametrize("http_status", [429, 503])
+def test_no_wait_when_another_backoff_cannot_fit(monkeypatch, http_status):
+    monkeypatch.setattr(sandbox_client.random, "random", lambda: 0.5)
+    payload = {"code": "dispatcher_draining"}
+    slept, posts, mints = [], [], []
+
+    class Token(_TokenOpener):
+        def open(self, request, timeout):
+            mints.append(request.full_url)
+            return super().open(request, timeout)
+
+    class Opener:
+        def open(self, request, timeout):
+            posts.append(request.full_url)
+            raise sandbox_client.urllib.error.HTTPError(
+                request.full_url,
+                http_status,
+                "refused",
+                {"Content-Length": str(len(json.dumps(payload).encode()))},
+                io.BytesIO(json.dumps(payload).encode()),
+            )
+
+    status, answer, files = sandbox_client.call_run(
+        Opener(),
+        Token(),
+        _TOKEN_ENV,
+        "http://d",
+        {},
+        2,
+        sleep=slept.append,
+        clock=lambda: 0,
+    )
+    assert status == http_status
+    assert answer == payload
+    assert files == []
+    assert len(posts) == 1
+    assert slept == []
+    assert len(mints) == 1
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "complete",
+        "truncated",
+        "oversized",
+        "bad-length",
+        "negative-length",
+        "duplicate-length",
+        "chunked",
+        "truncated-chunked",
+    ],
+)
+def test_drain_retry_requires_a_complete_bounded_http_frame(monkeypatch, frame):
+    monkeypatch.setattr(sandbox_client, "MAX_RESPONSE_BYTES", 64)
+    body = b'{"code":"dispatcher_draining"}'
+    length = str(len(body))
+    if frame == "truncated":
+        length = str(len(body) + 8)
+    elif frame == "oversized":
+        body += b" " * 64
+        length = str(len(body))
+    elif frame == "bad-length":
+        length = "invalid"
+    elif frame == "negative-length":
+        length = "-1"
+    headers = f"Content-Length: {length}\r\n".encode()
+    if frame == "duplicate-length":
+        headers += headers
+    if frame in ("chunked", "truncated-chunked"):
+        headers = b"Transfer-Encoding: chunked\r\n"
+        body = f"{len(body):x}\r\n".encode() + body + b"\r\n" + (b"0\r\n\r\n" if frame == "chunked" else b"")
+
+    def response(wire):
+        class Socket:
+            def makefile(self, *_args, **_kwargs):
+                return io.BytesIO(wire)
+
+        value = http.client.HTTPResponse(Socket())
+        value.begin()
+        return value
+
+    refused = response(b"HTTP/1.1 503 Unavailable\r\n" + headers + b"\r\n" + body)
+    posts = []
+
+    class Opener:
+        def open(self, request, timeout):
+            posts.append(request.full_url)
+            if len(posts) == 1:
+                raise sandbox_client.urllib.error.HTTPError(request.full_url, 503, "draining", refused.headers, refused)
+            return response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+    status, *_ = sandbox_client.call_run(
+        Opener(), _TokenOpener(), _TOKEN_ENV, "http://d", {}, 30, sleep=lambda _: None, clock=lambda: 0
+    )
+    valid = frame == "complete"
+    assert status == (200 if valid else 503)
+    assert len(posts) == (2 if valid else 1)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("framing", ["no-length", "read-fails", "conflicting-encoding", "complete-invalid-json"])
+def test_refusal_framing_is_independent_of_json(status, framing):
+    raw = b"not-json" if framing == "complete-invalid-json" else b'{"code":"dispatcher_draining"}'
+    headers = {"Content-Length": str(len(raw))}
+    if framing == "no-length":
+        headers = {}
+    if framing == "conflicting-encoding":
+        headers["Transfer-Encoding"] = "chunked"
+
+    class Body(io.BytesIO):
+        def read(self, size):
+            if framing == "read-fails":
+                raise http.client.IncompleteRead(b"partial")
+            return super().read(size)
+
+    body = Body(raw)
+    payload, complete = sandbox_client._error_payload(
+        sandbox_client.urllib.error.HTTPError("http://d", status, "refused", headers, body)
+    )
+    assert body.closed
+    assert complete == (framing == "complete-invalid-json")
+    if framing == "complete-invalid-json":
+        assert payload == {}

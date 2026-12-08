@@ -334,11 +334,23 @@ def test_a_waited_multipart_response_holds_the_slot_until_sent(server, fake_k8s,
         real(self, envelope, files)
 
     monkeypatch.setattr(http_api.Handler, "_send_with_files", send)
-    released = threading.Event()
-    real_release = tasks.release
-    monkeypatch.setattr(tasks, "release", lambda task_id: (real_release(task_id), released.set()))
+    released, worker_released, allow_response_release = threading.Event(), threading.Event(), threading.Event()
+    real_release, real_worker_release = tasks.release_response, tasks.release
+
+    def release_response(task_id):
+        assert allow_response_release.wait(5)
+        real_release(task_id)
+        released.set()
+
+    monkeypatch.setattr(tasks, "release", lambda task_id: (real_worker_release(task_id), worker_released.set()))
+    monkeypatch.setattr(tasks, "release_response", release_response)
     fake_k8s["outputs"] = {"a": b"x"}
-    _run(server, accept="multipart/form-data")
-    assert seen == [1]
-    assert released.wait(5)  # the client can finish reading before the handler releases
+    try:
+        _run(server, accept="multipart/form-data")
+        assert seen == [1]
+        assert worker_released.wait(5)
+        assert tasks.slots_in_use() == 1  # HTTP still owns the fully delivered response
+    finally:
+        allow_response_release.set()
+    assert released.wait(5)  # observe the final owner, not worker hold
     assert tasks.slots_in_use() == 0

@@ -8,10 +8,11 @@ Not a trust boundary: it holds no allowlist and makes no authorization decision.
 in an authorized job can mint the same token and call /run with curl, so the dispatcher
 has to be correct against a hand-rolled request, and is.
 
-Retry policy: only a 429 is retried, with jittered exponential backoff under one total
-time budget. A 429 is refused before a task is admitted, so repeating it cannot run a
-task twice. Anything after admission (a timeout, a dropped connection) is NOT retried:
-the task may still be running and there is no idempotency key.
+Retry policy: retry a 429 or an explicit dispatcher_draining 503, with jittered
+exponential backoff under one total time budget. Both refuse a task before admission,
+so repeating them cannot run a task twice. Anything after admission (a timeout, a
+dropped connection) is NOT retried: the task may still be running and there is no
+idempotency key.
 """
 
 from __future__ import annotations
@@ -139,7 +140,8 @@ def call_run(
     clock=None,
     encoded: tuple[str, bytes] | None = None,
 ) -> tuple[int, dict, list[tuple[str, bytes]]]:
-    """POST /run, retrying only 429 until `max_wait_s` has passed. Returns (status, json,
+    """POST /run, retrying 429 or an explicit unadmitted drain refusal within max_wait_s.
+    Returns (status, json,
     output files). `encoded` is a multipart request (Content-Type, bytes) carrying input
     files; a waited run asks for its output files, which come back as multipart."""
     # Resolved per call, not as default arguments: a default binds the function object at
@@ -154,15 +156,16 @@ def call_run(
     delay = 5.0
     payload: dict = {}
     retrying = False
+    last_status = 429
     while True:
-        # A retry must never be SENT past the budget. Checked before minting as well as
+        # A retry attempt must not START past the budget. Checked before minting as well as
         # after: a mint once the budget is spent is an OIDC request that can take its whole
         # timeout, and its failure would be reported instead of the 429 that stopped us.
         if retrying and clock() >= deadline:
-            return 429, payload, []
+            return last_status, payload, []
         token = mint_token(token_opener, env)  # re-minted per attempt: tokens are short-lived
         if retrying and clock() >= deadline:  # minting can itself take time
-            return 429, payload, []
+            return last_status, payload, []
         request = urllib.request.Request(  # noqa: S310  (endpoint is an action input)
             f"{endpoint}/run",
             data=data,
@@ -174,14 +177,19 @@ def call_run(
                 status, raw = response.status, response.read(MAX_RUN_RESPONSE_BYTES + 1)
                 kind = response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as exc:
-            payload = _error_payload(exc)
-            if exc.code != 429:
+            payload, complete = _error_payload(exc)
+            if not complete or (
+                exc.code != 429 and not (exc.code == 503 and payload.get("code") == "dispatcher_draining")
+            ):
                 return exc.code, payload, []
+            last_status = exc.code
             remaining = deadline - clock()
             if remaining <= 0:
-                return 429, payload, []
+                return last_status, payload, []
             wait = min(delay * (0.5 + random.random()), remaining)  # noqa: S311  (jitter, not crypto)
-            print(f"dispatcher at capacity (429); retrying in {wait:.0f}s", flush=True)
+            if wait >= remaining:
+                return last_status, payload, []  # no further attempt fits in the remaining budget
+            print(f"dispatcher refused admission ({last_status}); retrying in {wait:.0f}s", flush=True)
             sleep(wait)
             retrying = True
             delay = min(delay * 2, 120.0)
@@ -204,12 +212,41 @@ def call_run(
         return status, payload, files
 
 
-def _error_payload(exc: urllib.error.HTTPError) -> dict:
+def _error_payload(exc: urllib.error.HTTPError) -> tuple[dict, bool]:
+    """Payload and independently verified refusal framing.
+
+    Only fixed-length, bounded responses qualify for automatic retry (including
+    429). urllib does not strictly validate every chunk delimiter, so chunked or
+    close-delimited refusals are returned to the caller without retrying. The
+    dispatcher itself always sends Content-Length. Invalid JSON is not a framing
+    failure: a complete 429 still proves refusal; 503 additionally needs its code.
+    """
     try:
-        payload = json.loads(exc.read(MAX_RESPONSE_BYTES) or b"{}")
-    except (OSError, ValueError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+        raw = exc.read(MAX_RESPONSE_BYTES + 1)
+        headers = exc.headers or {}
+        length = headers.get("Content-Length")
+        lengths = (
+            headers.get_all("Content-Length", [])
+            if hasattr(headers, "get_all")
+            else ([length] if length is not None else [])
+        )
+        complete = (
+            len(lengths) == 1
+            and not headers.get("Transfer-Encoding")
+            and isinstance(length, str)
+            and length.isascii()
+            and length.isdigit()
+            and int(length) == len(raw) <= MAX_RESPONSE_BYTES
+        )
+        try:
+            payload = json.loads(raw or b"{}")
+        except ValueError:
+            payload = {}
+        return (payload if isinstance(payload, dict) else {}), bool(complete)
+    except (OSError, ValueError, http.client.HTTPException):
+        return {}, False
+    finally:
+        exc.close()
 
 
 # Error keys that do not fail the step, by where they came from.

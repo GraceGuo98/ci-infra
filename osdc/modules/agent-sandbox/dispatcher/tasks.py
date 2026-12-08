@@ -60,14 +60,39 @@ class InputFile:
 
 _TASKS: dict[str, dict] = {}
 _TASKS_LOCK = threading.Lock()
+_DRAINING = False
 
 
+class DrainingError(RuntimeError):
+    """The process has stopped admitting tasks, independently of its capacity."""
+
+
+class TaskIdUnavailable(RuntimeError):
+    """No unused task id could be allocated; this is not a capacity refusal."""
+
+
+def begin_draining() -> bool:
+    """Stop admission atomically with slot allocation. True only on the first call."""
+    global _DRAINING
+    with _TASKS_LOCK:
+        first = not _DRAINING
+        _DRAINING = True
+        return first
+
+
+def is_draining() -> bool:
+    with _TASKS_LOCK:
+        return _DRAINING
+
+
+@sandboxd.task_token()
 def _run_to_completion(
     task_id: str, grant, inputs: tuple[InputFile, ...] = ()
 ) -> tuple[dict, dict, list[outputs.OutputFile]]:
     """Claim a sandbox, write the input files into it, run the task, collect its output
     files. Returns (what the task printed, the dispatcher's own errors, output files).
-    Never raises.
+    Expected transport failures become dispatch errors; run_and_record contains
+    unexpected execution or cleanup exceptions too.
 
     Underscored because it does not release the slot start_task() reserved; going through
     run_and_record() is what does. A caller that paired start_task() with this one would
@@ -169,11 +194,15 @@ def _last_json_object(text: str) -> dict | None:
     return None
 
 
+def _owns_slot(task: dict) -> bool:
+    return task["state"] == "running" or bool(task.get("held") or task.get("response_pending"))
+
+
 def _running_locked() -> int:
-    """Slots taken: tasks in flight, and finished ones whose response is still being sent
-    (`held`). Callers hold _TASKS_LOCK, which is not reentrant, so this cannot go through
+    """Slots taken: tasks in flight, worker-held file memory and HTTP response ownership.
+    Callers hold _TASKS_LOCK, which is not reentrant, so this cannot go through
     slots_in_use()."""
-    return sum(1 for t in _TASKS.values() if t["state"] == "running" or t.get("held"))
+    return sum(1 for t in _TASKS.values() if _owns_slot(t))
 
 
 def _prune_locked(now: float) -> None:
@@ -183,7 +212,11 @@ def _prune_locked(now: float) -> None:
     this dict is the one thing in a long-running dispatcher that grows without a bound
     of its own.
     """
-    stale = [tid for tid, t in _TASKS.items() if t["state"] == "done" and now - t["finished_at"] > RESULT_RETENTION_S]
+    stale = [
+        tid
+        for tid, t in _TASKS.items()
+        if t["state"] == "done" and not _owns_slot(t) and now - t["finished_at"] > RESULT_RETENTION_S
+    ]
     for tid in stale:
         del _TASKS[tid]
 
@@ -194,12 +227,14 @@ def _finish(task_id: str, record: dict, hold: bool = False) -> None:
         # running one, and losing the field here would make every finished task
         # readable by any caller.
         owner = _TASKS.get(task_id, {}).get("owner", "")
+        response_pending = _TASKS.get(task_id, {}).get("response_pending", False)
         _TASKS[task_id] = {
             "state": "done",
             "record": record,
             "finished_at": time.monotonic(),
             "owner": owner,
             "held": hold,
+            "response_pending": response_pending,
         }
 
 
@@ -214,7 +249,21 @@ def abandon(task_id: str) -> None:
     too, and would be dropped."""
     with _TASKS_LOCK:
         if _TASKS.get(task_id, {}).get("state") == "running":
-            del _TASKS[task_id]
+            if _TASKS[task_id].get("response_pending"):
+                _TASKS[task_id]["state"] = "abandoned"
+            else:
+                del _TASKS[task_id]
+
+
+def release_response(task_id: str) -> None:
+    """Release only HTTP's ownership, independently of worker execution/file memory."""
+    with _TASKS_LOCK:
+        task = _TASKS.get(task_id)
+        if task is not None:
+            if task["state"] == "abandoned":
+                del _TASKS[task_id]
+            else:
+                task["response_pending"] = False
 
 
 def release(task_id: str) -> None:
@@ -224,8 +273,8 @@ def release(task_id: str) -> None:
             _TASKS[task_id]["held"] = False
 
 
-def start_task(owner: str) -> str | None:
-    """Reserve a slot and return its task id. None when at capacity or unable to mint one.
+def start_task(owner: str, *, response_pending: bool = False) -> str | None:
+    """Reserve a slot, or return None at capacity. Drain/id failures have distinct types.
 
     `owner` is the Grant's caller. It is recorded now rather than derived later because
     /status must be able to refuse a caller asking about somebody else's task, and after
@@ -233,6 +282,8 @@ def start_task(owner: str) -> str | None:
     """
     now = time.monotonic()
     with _TASKS_LOCK:
+        if _DRAINING:
+            raise DrainingError("dispatcher is draining")
         _prune_locked(now)
         if _running_locked() >= MAX_CONCURRENT_TASKS:
             return None
@@ -243,9 +294,15 @@ def start_task(owner: str) -> str | None:
         for _ in range(8):
             task_id = uuid.uuid4().hex[:12]
             if task_id not in _TASKS:
-                _TASKS[task_id] = {"state": "running", "result": {}, "finished_at": 0.0, "owner": owner}
+                _TASKS[task_id] = {
+                    "state": "running",
+                    "result": {},
+                    "finished_at": 0.0,
+                    "owner": owner,
+                    "response_pending": response_pending,
+                }
                 return task_id
-    return None
+    raise TaskIdUnavailable("unable to allocate a task id")
 
 
 def status(task_id: str, owner: str) -> dict | None:
@@ -260,8 +317,9 @@ def status(task_id: str, owner: str) -> dict | None:
     live entry.
     """
     with _TASKS_LOCK:
+        _prune_locked(time.monotonic())
         task = _TASKS.get(task_id)
-        if task is None or task.get("owner") != owner:
+        if task is None or task.get("owner") != owner or task["state"] == "abandoned":
             return None
         if task["state"] == "running":
             return {"state": "running", "task_id": task_id}
@@ -289,29 +347,31 @@ def run_and_record(
     `outputs` describe the files that went in and came out; `result` is what the task
     printed, its own `errors` included.
 
-    KNOWN GAP (deferred, see README § Limitations "A slot can leak for the life of the
-    pod"): the slot start_task() reserved is released only by reaching _finish() below,
-    and nothing holds that if the runner raises. _run_to_completion() says it never
-    raises and catches (ApiError, OSError), but kube._k8s_api() and kube._read_token()
-    raise bare RuntimeError from OUTSIDE api_request()'s try block, so those escape —
-    from its `finally: kube.delete_claim(...)` too, meaning a leaked slot does not imply
-    the claim was never created. The entry then stays "running" forever: _prune_locked()
-    only drops "done" ones and _running_locked() keeps counting it against
-    MAX_CONCURRENT_TASKS.
-
-    NOT simply a try/finally around _finish(): `result` is unbound on that path, so the
-    fix has to decide what a crashed task records and whether the exception still
-    propagates to the caller. Reachability is low, the loss is permanent.
+    An unexpected failure records a synthetic error with no proposed effects. Exception
+    text can contain credentials or request data, so only its type is reported. The
+    handler still owns a held slot until it has sent (or abandoned) the response.
     """
-    result, errors, files = _run_to_completion(task_id, grant, inputs)
-    # Proposed writes are screened against the Grant before anyone can read them back.
-    accepted, rejected = effects.screen(result, grant, errors)
-    if rejected:
-        errors["effects"] = rejected
-    record = {"errors": errors}
-    if accepted is not None:
-        record["effects"] = accepted
-    record.update(inputs=outputs.describe(inputs), outputs=outputs.describe(files), result=result)
+    input_metadata = []
+    try:
+        input_metadata = outputs.describe(inputs)
+        result, errors, files = _run_to_completion(task_id, grant, inputs)
+        # Proposed writes are screened before anyone can read them back.
+        accepted, rejected = effects.screen(result, grant, errors)
+        if rejected:
+            errors["effects"] = rejected
+        record = {"errors": errors}
+        if accepted is not None:
+            record["effects"] = accepted
+        record.update(inputs=input_metadata, outputs=outputs.describe(files), result=result)
+    except Exception as exc:
+        record = {
+            "errors": {"dispatch": f"unexpected task failure ({type(exc).__name__})"},
+            "inputs": input_metadata,
+            "outputs": [],
+            "result": {},
+        }
+        files = []
+    # Outside the exception handler: no traceback keeps input/output buffers alive.
     _finish(task_id, record, hold)
     return _envelope(task_id, record), files
 
@@ -320,10 +380,6 @@ def run_in_background(task_id: str, grant, handed_over: list) -> None:
     """Run the task on its own thread. `handed_over` is a one-item list holding the input
     files, which the thread takes out, so nothing else keeps them; the slot is held until
     the run has returned and dropped them, so the slot count bounds their memory here too."""
-    # KNOWN GAP, and a SEPARATE fix site from run_and_record()'s: if start() itself
-    # fails (thread exhaustion, interpreter shutdown) the slot start_task() reserved is
-    # already taken and no thread exists to release it. Cleanup has to live here or in
-    # the caller, not in the runner.
 
     def work() -> None:
         try:
@@ -331,4 +387,9 @@ def run_in_background(task_id: str, grant, handed_over: list) -> None:
         finally:
             release(task_id)
 
-    threading.Thread(target=work, daemon=True).start()
+    try:
+        threading.Thread(target=work, daemon=True).start()
+    except Exception:
+        handed_over.clear()
+        abandon(task_id)
+        raise

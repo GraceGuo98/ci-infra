@@ -1,0 +1,157 @@
+"""A's real operator barrier, independent of all PR B code and objects."""
+
+import base64
+import copy
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import drain_gate as gate
+import pytest
+import yaml
+
+
+@pytest.fixture
+def pod():
+    file = Path(__file__).resolve().parents[2] / "kubernetes/base/dispatcher.yaml"
+    spec = next(d for d in yaml.safe_load_all(file.read_text()) if d and d["kind"] == "Deployment")["spec"]["template"][
+        "spec"
+    ]
+    return {
+        "metadata": {"uid": "old", "name": "old", "labels": {"app": "sandbox-dispatcher"}},
+        "spec": copy.deepcopy(spec),
+        "status": {"phase": "Running"},
+    }
+
+
+class API:
+    def __init__(self, pod=None):
+        self.pods = [pod] if pod else []
+        self.claims, self.sandboxes = [], []
+        self.objects = {
+            ("namespace", "ai-sandbox"): {"kind": "Namespace"},
+            ("crd", "sandboxclaims.extensions.agents.x-k8s.io"): {},
+            ("crd", "sandboxes.agents.x-k8s.io"): {},
+        }
+        for key in list(self.objects):
+            if key[0] == "crd":
+                self.objects[key] = {"kind": "CRD"}
+
+    def optional(self, kind, name):
+        return self.objects.get((kind, name))
+
+    def __call__(self, path):
+        return {gate.ROOT + "/pods": self.pods, gate.CLAIMS: self.claims, gate.SANDBOXES: self.sandboxes}[path]
+
+
+def test_empty_first_install_does_not_need_pause_or_b():
+    api = API()
+    gate.check(api, paused=False)
+    api.objects = {}
+    gate.check(api, paused=False)
+    with pytest.raises(ValueError, match="no dispatcher"):
+        gate.check(api, paused=True, rehearse=True)
+
+
+@pytest.mark.parametrize("terminating", [False, True])
+def test_actual_legacy_pod_blocks_even_without_deployment(pod, terminating):
+    pod["spec"]["containers"][0]["readinessProbe"]["httpGet"]["path"] = "/healthz"
+    if terminating:
+        pod["metadata"]["deletionTimestamp"] = "now"
+    api = API(pod)
+    with pytest.raises(ValueError, match="active legacy Pods"):
+        gate.check(api, paused=True)
+    pod["status"]["phase"] = "Failed"
+    gate.check(api, paused=True)
+
+
+def test_live_a_needs_external_submitter_pause_before_any_mutation(pod, monkeypatch):
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: pytest.fail("must not mutate"))
+    with pytest.raises(ValueError, match="pause ALL"):
+        gate.check(API(pod), paused=False)
+
+
+@pytest.mark.parametrize("rehearse", [True, False])
+def test_waits_for_old_uid_response_and_task_resource_chain(pod, monkeypatch, rehearse):
+    api = API(pod)
+    api.objects[("deployment", "sandbox-dispatcher")] = {"kind": "Deployment"}
+    api.claims = [{"metadata": {"name": "claim"}}]
+    api.sandboxes = copy.deepcopy(api.claims)
+    calls, waiting = [], []
+    monkeypatch.setattr(gate.subprocess, "run", lambda args, **kw: calls.append(args))
+
+    def finish(_):
+        waiting.append(True)
+        # These objects, not just Deployment Ready, define the resource barrier.
+        api.pods = [dict(pod, metadata={**pod["metadata"], "uid": "new"})] if rehearse else []
+        api.claims, api.sandboxes = [], []
+
+    gate.check(api, paused=True, rehearse=rehearse, sleep=finish)
+    assert waiting == [True]
+    assert calls[0][1:3] == (["rollout", "restart"] if rehearse else ["scale", "deployment/sandbox-dispatcher"])
+    assert (len(calls) == 2) is rehearse
+
+
+def test_timeout_does_not_touch_proxy_or_base_dependencies(pod, monkeypatch):
+    api = API(pod)
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: pytest.fail("orphan: no Deployment to scale"))
+    with pytest.raises(TimeoutError, match="keep submitters paused"):
+        gate.check(api, paused=True, deadline=0)
+    with pytest.raises(ValueError, match="no supported"):
+        gate.check(API(), paused=True, rehearse=True)
+
+
+@pytest.mark.parametrize("problem", ["missing", "mismatch", "valid", "no-template"])
+def test_existing_credential_cannot_silently_rotate(problem):
+    api = API()
+    api.objects[("crd", "sandboxtemplates.extensions.agents.x-k8s.io")] = {"kind": "CRD"}
+    template = {"spec": {"podTemplate": {"spec": {"containers": [{"args": []}]}}}}
+    if problem != "no-template":
+        api.objects[("sandboxtemplate", "sandbox-task")] = template
+    if problem != "missing":
+        api.objects[("secret", "sandboxd-token")] = {"data": {"token": base64.b64encode(b"fixture").decode()}}
+    if problem == "valid":
+        template["spec"]["podTemplate"]["spec"]["containers"][0]["args"] = [
+            "--auth-token-sha256=" + hashlib.sha256(b"fixture").hexdigest()
+        ]
+    if problem in {"missing", "mismatch"}:
+        with pytest.raises(ValueError, match=r"token|maintenance"):
+            gate.verify_token(api)
+    else:
+        gate.verify_token(api)
+
+
+def test_kubectl_queries_fail_closed_and_reject_partial_inventory(monkeypatch):
+    answers = iter(
+        [
+            SimpleNamespace(stdout='{"items":[]}'),
+            SimpleNamespace(stdout=""),
+            SimpleNamespace(stdout='{"kind":"Pod"}'),
+            SimpleNamespace(stdout='{"items":[],"metadata":{"continue":"more"}}'),
+        ]
+    )
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: next(answers))
+    api = gate.Kubectl()
+    assert api("/pods") == []
+    assert api.optional("namespace", "missing") is None
+    assert api.optional("pod", "present")["kind"] == "Pod"
+    with pytest.raises(ValueError, match="partial inventory"):
+        api("/pods")
+
+
+@pytest.mark.parametrize("command", ["check", "rehearse"])
+def test_cli_dispatches_to_real_standalone_gate(monkeypatch, command):
+    monkeypatch.setattr(gate.sys, "argv", ["gate", command])
+    monkeypatch.setattr(gate, "Kubectl", API)
+    assert gate.main() == (1 if command == "rehearse" else 0)
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_full_deploy_new_cluster_probe_requires_verified_absence(monkeypatch, exists):
+    monkeypatch.setattr(gate.sys, "argv", ["gate", "check", "--cluster-name", "fixture", "--region", "us-east-1"])
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=1, stderr="Forbidden" if exists else "(ResourceNotFoundException)"),
+    )
+    assert gate.main() == (1 if exists else 0)

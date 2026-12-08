@@ -616,13 +616,16 @@ class TestClaim:
         }
         assert kube.claim_state("abc123abc123")[0] == "failed"
 
-    def test_delete_failure_is_logged_not_raised(self, fake_k8s, monkeypatch, capsys):
+    def test_delete_failure_is_logged_not_raised(self, fake_k8s, monkeypatch):
+        messages = []
+        monkeypatch.setattr(kube.diagnostics, "emit", messages.append)
+
         def boom(*a, **kw):
             raise kube.ApiError("sandboxclaims.extensions.agents.x-k8s.io is forbidden")
 
         monkeypatch.setattr(kube, "api_request", boom)
         kube.delete_claim("abc123abc123")
-        assert "shutdownTime will collect it" in capsys.readouterr().out
+        assert "shutdownTime will collect it" in messages[0]
 
 
 @pytest.fixture
@@ -1089,11 +1092,13 @@ class TestServerShape:
             def __init__(self, address, handler):
                 bound["address"] = address
                 bound["handler"] = handler
+                self.server_port = address[1]
 
             def serve_forever(self):
                 bound["served"] = True
 
         monkeypatch.setattr(http_api, "HTTPServerV6", FakeServer)
+        monkeypatch.setattr(entrypoint, "_serve", lambda server, *_: server.serve_forever())
         entrypoint.main()
         assert bound["address"] == ("::", entrypoint.PORT)
         assert bound["handler"] is http_api.Handler

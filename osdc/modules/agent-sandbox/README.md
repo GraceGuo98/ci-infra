@@ -329,7 +329,12 @@ anywhere under `/workspace`, so who can reach it is the boundary:
   warm pod exists before its task. Each call does hand the token to that pod's `sandboxd`,
   which runs the task as the same user, so treat it as readable by task code: the network
   rule above is what keeps task pods apart, and the token covers what that rule does not
-  see. Rotate by deleting the Secret and redeploying.
+  see. Rotate only during coordinated maintenance: pause submitters, drain all dispatcher
+  replicas and collect results, scale the Deployment to zero and wait for its actual Pods
+  and task Claims to disappear, then replace the Secret, replace old warm Pods, redeploy
+  and validate before resuming callers. Do not delete the Secret during ordinary rollout.
+  Each task pins its first RPC credential through input, execution and output transfers;
+  this preserves in-flight output access but does not make mixed warm-pool digests safe.
 - **No TLS** (`sandboxd` does not terminate it): the prompt and result cross the pod
   network in plaintext, as they already do on the caller's `/run`.
 - Code inside a task can reach its own `sandboxd`, which gains it nothing: it already runs
@@ -411,9 +416,17 @@ granted but not routed fetches anonymously and 404s, routed but not allowlisted 
 
 `action/` is a composite action that mints the job's OIDC token, calls `/run` under a
 manifest, and exposes `task-id`, `report`, `result-file` (the envelope as JSON) and, on a
-waited run, `outputs-dir`, `conclusion`, `execution_file` and `structured_output`. It retries only a
-`429` (jittered backoff under `max-wait` seconds), never a failure after the task was
-admitted. Pin it by commit sha; it runs with the calling job's identity.
+waited run, `outputs-dir`, `conclusion`, `execution_file` and `structured_output`. It retries
+`429` and complete `503` responses marked `dispatcher_draining`, both refusals before admission,
+with jittered backoff under one `max-wait` budget for starting retry attempts. That budget
+excludes admitted task execution and is not a wall-clock bound on connection establishment
+or refusal-body reads, which still use the request socket timeout.
+Generic 503, truncated responses and connection failures are not retried.
+Automatic retries require a bounded, complete Content-Length refusal; chunked and
+close-delimited refusals are returned without retry. A complete 429 may retry even
+without valid JSON, while 503 additionally requires `dispatcher_draining`. The retry
+budget limits starting new attempts, not connection wall time or task duration.
+Pin it by commit sha; it runs with the calling job's identity.
 
 ```yaml
 permissions:
@@ -665,6 +678,102 @@ last task runs under `osdc-integration-test-claude-code` (`harness: claude-code`
 Code reads the checkout and returns `execution_file` and a `--json-schema` structured
 output.
 
+## Dispatcher shutdown
+
+SIGTERM starts a bounded drain. Admission and the drain transition share the task-table
+lock, so a reservation either precedes the transition or is refused. `/readyz` becomes
+503, while `/healthz` remains 200 and reports the remaining slots. New `/run` requests
+receive 503 (capacity exhaustion during normal operation remains 429). Drain refusals
+close the connection without reading the remaining upload; streaming clients may see a
+socket error instead of the HTTP response. Explicit drain refusals carry
+`code: dispatcher_draining`; the action retries only that unadmitted refusal and 429
+within its existing retry budget, never generic 503 or ambiguous disconnects.
+Already admitted synchronous and asynchronous execution continues. Both the worker
+and the HTTP response own the slot until each has finished or abandoned it, including
+an asynchronous 202/task-id receipt after the worker has already completed.
+Status reads continue only on the same live dispatcher: the Service may route to a
+different replica with no record, and draining removes the old replica from endpoints.
+There is no cross-replica or post-restart guarantee for asynchronous result retrieval.
+
+The application allows 2280 seconds from its first observed stop notification. This
+includes a 30-second minimum settle interval for endpoint removal, not an extra sleep
+after tasks finish. The budget covers the maximum 2100-second task deadline, input
+upload, file/API RPC and claim cleanup headroom, and sending the response. These are
+best-effort allowances: per-socket timeouts do not bound every slow peer or API call.
+A standby watchdog starts before HTTP serving and enforces the overall deadline, even if a lock or server close
+blocks. It logs the last observed slot count and exits with status 1, without waiting
+for daemon request/task threads or Python cleanup. Successful draining exits 0.
+
+The Pod has a 2340-second termination grace. Its `preStop` sends SIGTERM to Python PID 1
+**before** sleeping for 30 seconds; the application then stops admission while endpoints
+are being removed. The kubelet's later SIGTERM does not reset the deadline. The hook
+consumes the Pod grace; it does not extend it. `/healthz` keeps its existing semantics;
+no new liveness probe is introduced. The Deployment progress deadline and the CLI
+rollout wait are both currently 85 minutes, but have different semantics: progress
+is not a total drain deadline, and `rollout status` does not wait for terminating old
+Pods. Neither is proof that old responses were delivered. A separate old-Pod UID/drain
+barrier is still required before dependent destructive operations. The signing-key fallback requires two
+hours of remaining validity. The workflow's existing 180-minute job and two-hour AWS
+session duration remain unchanged. Long manual/CI deployments require a credential provider valid for the whole
+operation; credential renewal is a separate operational change, not shipped here.
+
+Ordinary execution exceptions record a failed result without leaking a slot;
+claim deletion errors are logged without replacing successful results or output files;
+a failed worker start abandons its reservation. Retention never prunes held responses.
+Normal claim deletion and the claim's existing `shutdownTime` remain in place. A forced
+exit cannot guarantee `finally` cleanup, result delivery or claim deletion: controller
+reconciliation/claim expiry remain responsible for any orphan, and this change does
+not strengthen their guarantees. It introduces no task migration or durable results.
+Validate endpoint removal, long tasks, claim expiry and rollout timing on staging;
+local process tests cannot establish EKS, gVisor or ingress behavior.
+
+The first upgrade from an image without drain support cannot protect requests on the
+old Pods. The stock deploy script refuses a live legacy Pod without the readiness/hook/time-budget drain protocol, including terminating Pods. Pause submitters, confirm old requests are finished and asynchronous results
+collected, then upgrade. Validate draining on a subsequent rollout between supported
+versions. Uninstall, forced base-node updates, simultaneous proxy changes and the
+forced NodeClaim recycling are not lossless drain paths. Full deployment now skips
+configured automatic all-node recycling when agent-sandbox is selected; explicit
+`just recycle-nodes` refuses while the `ai-sandbox` namespace exists, including after a dispatcher Deployment has been removed but orphaned tasks remain. This protects
+task nodes and runner callers together, without treating old dispatcher disappearance
+as a sufficient barrier. A future coordinated maintenance/recycling procedure must
+pause every producer and preserve caller dependencies before deleting nodes;
+`do-not-disrupt` alone is not a deployment barrier.
+
+### Standalone controlled upgrades and candidate acceptance
+
+This change uses only local worker/response slots. There is no capacity budget file,
+shared ledger, Pod UID, inventory RBAC or namespace-wide 429 guarantee. Readiness
+checks only local drain state. No full-load lossless rolling claim is made.
+
+Before a module/full/base update, pause **all** submitters externally and collect
+asynchronous results. Set `OSDC_SANDBOX_SUBMITTERS_PAUSED=yes` to acknowledge that
+operator action. The independent `drain_gate.py` checks actual Pods, including orphan
+and terminating dispatcher Pods. It rejects live versions without the drain protocol;
+finish their requests and responses before removing them. For supported versions,
+maintenance scales dispatcher to zero and waits for its actual Pods, Claims,
+Sandboxes and task Pods to disappear before any proxy/base/Tofu mutation. No shared
+ConfigMap is created or required. Query failures stop deployment. Resume submitters
+only after every module and caller dependency is validated.
+
+Use `OSDC_SANDBOX_SUBMITTERS_PAUSED=yes just deploy-module <cluster> agent-sandbox`
+(or `just deploy <cluster>` for coordinated full maintenance). Do not recycle nodes
+or delete a namespace as a substitute for draining callers and tasks.
+
+The candidate-client entry accepts
+`just integration-test <staging> --sandbox-action-ref GraceGuo98/ci-infra/osdc/modules/agent-sandbox/action@<40-character-SHA>`.
+This operation requires separate authorization for its staging/workflow/test-PR effects.
+Start a synchronous, permitted multi-minute workload with expected output files, using
+that pinned client. Pause other submitters; once it is demonstrably running for at
+least three minutes, trigger
+`OSDC_SANDBOX_SUBMITTERS_PAUSED=yes just rehearse-agent-sandbox-drain <staging>`.
+The A-only rehearsal restarts just dispatcher and waits for the actual old Pod UIDs;
+it has **no ledger dependency**. Keep proxies and the runner client alive. Acceptance
+requires the same task ID, complete successful result, expected file contents/sizes
+and SHA256 hashes, with client start/end times proving the request spans the restart.
+Ready or a successful rollout command alone is not acceptance. This real staging
+scenario remains pending; local signal and file-transfer tests are not EKS evidence.
+
+
 ## Limitations (prototype — read before trusting it)
 
 - **Egress is NOT hard-enforced.** Under IPv6-only AWS VPC-CNI, `NetworkPolicy`
@@ -679,29 +788,11 @@ output.
 - **A cold fleet is slow to answer.** Task pods are created per request, so when no
   fleet node has a free slot the caller waits on Karpenter (1–2 minutes) before the
   clone even starts. The warm pool is at 0, so nothing keeps a pod or node warm.
-- **A dispatcher restart loses in-flight tasks.** Results live in the dispatcher's
-  memory, and a dropped `sandboxd` call kills its task, so a rollout or crash fails every
-  task in flight; the caller has to retry.
+- **Crashes or drain deadlines can lose in-flight tasks.** Results live in dispatcher
+  memory. Graceful shutdown preserves admitted work only within its bounded deadline;
+  a crash or forced exit can break the RPC/response and the caller may need to retry.
 - **Output is trusted as-is.** Nothing validates or gates what a task returns before a
   caller acts on it.
-- **A slot can leak for the life of the pod.** `run_and_record()` releases the slot
-  `start_task()` reserved only by reaching `_finish()`, and nothing holds that if the
-  runner raises. `_run_to_completion()` catches `(ApiError, OSError)`, but
-  `kube._k8s_api()` and `kube._read_token()` raise bare `RuntimeError` from outside
-  `api_request()`'s try block, so those escape — including from the `finally:
-  kube.delete_claim(...)`, which is why a leaked slot does not imply the claim was never
-  created. The entry then stays `"running"` forever: `_prune_locked()` only drops
-  `"done"` ones and `_running_locked()` keeps counting it against
-  `MAX_CONCURRENT_TASKS`. Symptoms are spread out — a waiting `/run` gets no response
-  at all and the handler logs a traceback, `/status` answers `"running"` forever,
-  `/healthz` shows `in_flight` that never drains, and enough leaks turn every later
-  call into a `429`. Reachability is low (an unset `KUBERNETES_SERVICE_HOST`, or the
-  projected token file missing at the moment it is read), but the loss is permanent.
-  **The fix is not simply a `try/finally` around `_finish()`** — `result` is unbound on
-  that path, so it needs a decision about what a crashed task records (a synthetic
-  error result, or dropping the reservation) and whether the exception still
-  propagates. `run_in_background()` needs its own cleanup rather than the same one: a
-  `Thread.start()` that fails leaves the slot reserved with no thread to release it.
 - **The proxy image floats** (`aws-sigv4-proxy:latest`) — digest-pin before
   non-prototype use.
 - **Callers are authenticated, but unbounded.** Every call carries a verified OIDC token
@@ -747,3 +838,20 @@ output.
 Secret-backed data sources (ClickHouse, Grafana, CloudWatch) should be exposed as
 **vetted MCP servers** that hold the secrets and expose only specific tools — the
 same principle as the proxies, at a finer grain than a whole-host allowlist.
+
+### Review hardening boundaries
+
+Diagnostics use a bounded queue and a raw daemon writer. Saturation can drop diagnostic
+messages; it cannot block result delivery or drain coordination. Diagnostics use stderr;
+the serialized pre-execution audit uses stdout, a bounded queue and a two-second
+acknowledgement deadline (cancelled earlier by drain). An unacknowledged audit refuses
+the task and releases admission, without starting a worker. A blocked sink cannot
+spawn unbounded writer threads or mix diagnostic fragments into audit records.
+A failed Claim CREATE performs one finite ownership GET and UID-conditional DELETE
+when the per-attempt annotation matches. A GET racing a still-pending POST, an API
+outage or forced process exit can still leave cleanup to `shutdownTime`.
+
+
+The AWS renewal and generic kubeconfig-lock changes from the development branch
+are deliberately separate from this change. Use one operator/context per cluster
+and a valid credential session for the whole controlled upgrade.

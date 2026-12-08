@@ -189,7 +189,7 @@ def _call(
     timed_out = threading.Event()
     timer = sock = fp = None
     try:
-        token = sandboxd.TOKEN_PATH.read_text().strip()
+        token = sandboxd.read_token()
         if any(c in token for c in "\r\n"):
             raise _Malformed("the sandboxd token spans lines")
         host = f"[{pod_ip}]" if ":" in pod_ip else pod_ip
