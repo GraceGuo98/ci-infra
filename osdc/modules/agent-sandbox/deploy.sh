@@ -34,9 +34,15 @@ source "$UPSTREAM_ROOT/scripts/kubectl-apply.sh"
 source "$UPSTREAM_ROOT/scripts/state-config.sh"
 : "${STATE_REGION:?state-config.sh did not export STATE_REGION}"
 CFG="$UPSTREAM_ROOT/scripts/cluster-config.py"
-# Direct module entry also owns a verified context; never reuse shared current-context.
-source "$UPSTREAM_ROOT/scripts/deploy-kubeconfig.sh"
-just _prepare-deploy-target "$CLUSTER"
+export OSDC_ROOT="$REPO_ROOT" OSDC_UPSTREAM="$UPSTREAM_ROOT"
+export CLUSTERS_YAML="${CLUSTERS_YAML:-$REPO_ROOT/clusters.yaml}"
+if [[ -z "${OSDC_DEPLOY_SESSION:-}" ]]; then
+  # Direct invocation has the same plan/confirmation transaction as the recipe,
+  # regardless of the caller's current directory.
+  exec just --justfile "$UPSTREAM_ROOT/justfile" --working-directory "$REPO_ROOT" deploy-module "$CLUSTER" agent-sandbox
+fi
+source "$UPSTREAM_ROOT/scripts/deploy-session.sh"
+just --justfile "$UPSTREAM_ROOT/justfile" --working-directory "$REPO_ROOT" _prepare-deploy-target "$CLUSTER"
 
 # --- Cleanup trap (Harbor port-forward + temp files) ---
 PF_PID=""
@@ -52,7 +58,6 @@ trap 'cleanup; deploy_kubeconfig_cleanup' EXIT
 NAMESPACE=ai-sandbox
 # Reuse one render for apply. A has no capacity file or ledger dependency.
 BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/")
-uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/drain_gate.py" check --cluster-id "$CLUSTER" --cluster-name "$CNAME" --region "$REGION"
 
 # --- Cluster configuration ---
 BUCKET_CFG=$(uv run "$CFG" "$CLUSTER" state_bucket)
@@ -63,6 +68,8 @@ if [[ -z "$BEDROCK_DEFAULT_MODEL_ID" ]]; then
   echo "[agent-sandbox] ERROR: agent_sandbox.default_model_id not set for $CLUSTER in clusters.yaml" >&2
   exit 1
 fi
+
+just --justfile "$UPSTREAM_ROOT/justfile" --working-directory "$REPO_ROOT" _agent-sandbox-drain-check "$CLUSTER" full verify
 
 # --- Build + push the images (mirrors modules/zombie-cleanup) ---
 # Content-hash tag per image over its own inputs, so a code change deploys a new
@@ -219,9 +226,9 @@ fi
 # empty read, so any other failed read aborts here (set -e) instead of minting a second
 # token whose digest would lock the dispatcher out of every new pod. A new token is stored
 # before its digest reaches the template, so a deploy that dies in between leaves the two
-# agreeing. Whitespace is dropped before hashing, as the dispatcher does before sending it.
+# agreeing. Whitespace is dropped only at the edges; internal whitespace is rejected before hashing.
 SANDBOXD_TOKEN=$(kubectl get secret sandboxd-token -n "$NAMESPACE" --ignore-not-found -o jsonpath='{.data.token}' \
-  | base64 -d | tr -d '[:space:]')
+  | base64 -d | uv run --project "$UPSTREAM_ROOT" "$UPSTREAM_ROOT/scripts/python/sandbox_token.py")
 if [[ -z "$SANDBOXD_TOKEN" ]]; then
   EXISTING_TEMPLATE=$(kubectl get deployment sandbox-dispatcher -n "$NAMESPACE" --ignore-not-found -o name)
   TEMPLATE_CRD=$(kubectl get crd sandboxtemplates.extensions.agents.x-k8s.io --ignore-not-found -o name)
@@ -485,7 +492,7 @@ kubectl rollout status deployment/sigv4-proxy -n "$NAMESPACE" --timeout=5m
 # the first symptom would be a private clone failing inside a task.
 kubectl rollout status deployment/git-proxy -n "$NAMESPACE" --timeout=5m
 # Wait for updated availability; this does NOT establish that old Pods finished drain.
-kubectl rollout status deployment/sandbox-dispatcher -n "$NAMESPACE" --timeout=85m
+kubectl rollout status deployment/sandbox-dispatcher -n "$NAMESPACE" --timeout=10m
 
 echo "[agent-sandbox] Deployed. The sandbox is callable from arc-runners like buildkitd,"
 echo "by a job presenting its GitHub OIDC token under a capability manifest; each call runs"

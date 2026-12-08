@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Serialize writers to the operator's shared kubeconfig. Deployment-private files
-# bypass this wrapper. Never steal an active writer's lock based only on its age.
+# Lock the canonical file AWS will update, independent of TMPDIR and aliases.
 set -euo pipefail
-LOCKDIR="${TMPDIR:-/tmp}/osdc-kubeconfig.lock"
-TIMEOUT=90
+CONFIG_PATH="${KUBECONFIG:-}"
+CONFIG_PATH="${CONFIG_PATH%%:*}"
+CONFIG_PATH="${CONFIG_PATH:-$HOME/.kube/config}"
+ARGS=("$@")
+for ((i = 0; i < ${#ARGS[@]}; i++)); do
+  if [[ "${ARGS[$i]}" == "--kubeconfig" ]]; then CONFIG_PATH="${ARGS[$((i + 1))]}"; fi
+  if [[ "${ARGS[$i]}" == --kubeconfig=* ]]; then CONFIG_PATH="${ARGS[$i]#*=}"; fi
+done
+CONFIG_PATH=$(python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$CONFIG_PATH")
+mkdir -p "$(dirname "$CONFIG_PATH")"
+LOCKDIR="${CONFIG_PATH}.osdc-lock"
 WAITED=0
 while ! mkdir "$LOCKDIR" 2>/dev/null; do
-  if ((WAITED >= TIMEOUT)); then
-    echo "ERROR: Timed out waiting for kubeconfig lock after ${TIMEOUT}s; verify its owner before removing an orphan lock." >&2
+  if ((WAITED >= 90)); then
+    echo "ERROR: kubeconfig lock timeout; verify owner before orphan recovery." >&2
     exit 1
   fi
   sleep 1
@@ -16,4 +24,4 @@ done
 trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-aws eks update-kubeconfig "$@"
+aws eks update-kubeconfig "${ARGS[@]}" --kubeconfig "$CONFIG_PATH"

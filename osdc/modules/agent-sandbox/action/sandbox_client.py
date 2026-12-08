@@ -240,7 +240,7 @@ def _error_payload(exc: urllib.error.HTTPError) -> tuple[dict, bool]:
         )
         try:
             payload = json.loads(raw or b"{}")
-        except ValueError:
+        except (ValueError, RecursionError):
             payload = {}
         return (payload if isinstance(payload, dict) else {}), bool(complete)
     except (OSError, ValueError, http.client.HTTPException):

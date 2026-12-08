@@ -53,7 +53,7 @@ For each queued candidate:
    rejects them; this approval is not permission to kill an in-flight legacy task.
 3. Approve the **`osdc-sandbox-maintenance`** environment deployment with exactly this
    comment, substituting the current run's full SHA, numeric run ID and run attempt
-   shown by GitHub (a rerun needs a new receipt):
+   shown by GitHub (use Re-run all jobs or a new workflow run to obtain a new receipt; Re-run failed jobs does not rerun a successful approval job):
 
    ```text
    sandbox-paused-and-collected cluster=meta-staging-aws-ue1 sha=<40-character-SHA> run=<run-id> attempt=<run-attempt>
@@ -63,7 +63,8 @@ For each queued candidate:
    [GitHub review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run).
    Missing reviews, rejected receipts, bots, wrong environments and stale SHA/run/attempt
    receipts cannot emit `paused=yes`. The reusable job checks the provided receipt before obtaining AWS
-   credentials. It then checks live state after obtaining read-only cluster access:
+   credentials. This is a process gate, not IAM privilege separation: OIDC is job-wide
+   and inventory/deployment use the same role. It then checks live state after making read-only calls with the deployment role:
    a candidate configuration without the module is not proof of uninstallation.
    A live sandbox namespace/resources still require approval; unreadable inventory
    or a missing consumer drain gate stops deployment. Only a verified empty target
@@ -81,6 +82,41 @@ No real staging run or environment-settings change is evidenced by local mocked 
 The pinned-client multi-minute task/file delivery rehearsal remains a separate pending
 acceptance; see the sandbox README. Allow for human approval and drain time as well
 as the CI battery when configuring the merge-queue timeout below.
+
+## Deployment transaction and supported maintenance ownership
+
+A deployment freezes `clusters.yaml`, its logical ID and backend region for all nested
+recipes. Existing S3 base state must identify the same physical EKS ARN/endpoint;
+STS account, live ARN, CA and creation identity are checked and pinned. Ordinary
+maintenance rejects adoption, implicit rename/migration and EKS replacement plans.
+A genuinely new state/cluster requires an independently verified
+`OSDC_EXPECTED_EKS_ARN`; it is not inferred as an adoption exemption.
+
+Every plan uses an absolute private path and `TF_DATA_DIR`, with a saved-plan hash
+and physical target ARN checked before apply. Full deployment prepares available
+module plans and offline checks before base's final confirmation and first scale-down;
+dispatcher is restored last. If an existing base plan changes outputs consumed by
+preplanned downstream modules, full stops before draining: first review and execute
+base-only maintenance, keep producers paused, then run a newly planned full/module
+update against the new base outputs. Compiled old-base plans are not reused across
+that transition. A first-install module plan that needs new base state is
+prepared after base exists, when no old sandbox work can be disrupted. Failed
+preflight/planning or declined final confirmation does not stop an existing dispatcher.
+After confirmation, later failures keep producers paused; there is no automatic rollback.
+
+**One maintainer per physical target, through validation, is a required precondition.**
+A local target lock rejects overlapping sessions on one host; it is not a distributed
+lock and cannot exclude another host or raw administrator commands. Supported CI callers
+must hold their workflow concurrency group through deploy, smoke and integration, as
+pre-merge and production callers do. A manual maintainer must coordinate with CI and
+other hosts until validation and explicit producer resumption finish. Do not bypass a
+lock; after an unclean kill verify no owner remains before recovering an orphan.
+
+The deploy job is capped at 110 minutes, below its 120-minute role session (lint/test
+also consume job time). Normal maintenance waits up to 45 minutes for actual controllers
+and resources, then uses a 10-minute dispatcher startup watch from zero replicas.
+It does not add credential renewal or promise an unlimited deployment window. Timeout
+is a failed maintenance, not authorization to resume producers.
 
 ## Fast vs slow jobs
 

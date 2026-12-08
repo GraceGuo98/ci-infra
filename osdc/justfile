@@ -170,7 +170,8 @@ deploy-status cluster name='':
 
 # Update kubeconfig for a cluster (aws eks update-kubeconfig)
 kubeconfig cluster:
-    @export CLUSTERS_YAML="{{CLUSTERS_YAML}}"; \
+    @if [ -n "${OSDC_DEPLOY_SESSION:-}" ]; then just _prepare-deploy-target "{{cluster}}"; exit $?; fi; \
+    export CLUSTERS_YAML="{{CLUSTERS_YAML}}"; \
     CNAME=$(uv run {{CFG}} {{cluster}} cluster_name); \
     REGION=$(uv run {{CFG}} {{cluster}} region); \
     echo "Updating kubeconfig for $CNAME ($REGION)..."; \
@@ -202,7 +203,7 @@ deploy cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
-    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
+    source "{{UPSTREAM}}/scripts/deploy-session.sh"
     CNAME=$(uv run "{{CFG}}" "$CLUSTER" cluster_name)
     # Discover once, but do not run custom checks until the user confirms.
     MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
@@ -217,37 +218,43 @@ deploy cluster:
     echo "Modules:"
     printf '%s\n' "$MODULES" | sed '/^$/d; s/^/  - /'
     echo ""
-    CONFIRM="${OSDC_CONFIRM:-ask}"
-    if [ "$CONFIRM" = "yes" ]; then
-        echo "Auto-confirmed (OSDC_CONFIRM=yes)"
-    elif [ "$CONFIRM" = "no" ]; then
-        echo "Cancelled (OSDC_CONFIRM=no)."
-        exit 1
-    else
-        read -p "Continue? [y/N] " -n 1 -r
-        echo
-        [[ $REPLY =~ ^[Yy]$ ]] || { echo "Cancelled."; exit 1; }
-    fi
+    echo "Read-only preflight/planning first; final maintenance confirmation is requested by base."
+    if [[ "${OSDC_CONFIRM:-ask}" == "no" ]]; then echo "Cancelled."; exit 1; fi
 
     # Select the target before the online pre-mutation barrier.
     just _prepare-deploy-target "$CLUSTER" yes
 
-    # Desired modules do not describe what is still installed on this target.
     SANDBOX_INSTALLED=$(just _agent-sandbox-drain-check "$CLUSTER" full inspect)
-    just _agent-sandbox-drain-check "$CLUSTER" full
+    CURRENT_MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
+    if [[ "$SANDBOX_INSTALLED" == "yes" && $'\n'"$CURRENT_MODULES"$'\n' != *$'\nagent-sandbox\n'* ]]; then
+        echo "ERROR: removing sandbox from desired modules is not retirement; use an explicit retirement procedure." >&2
+        exit 1
+    fi
+    just _agent-sandbox-drain-check "$CLUSTER" full preflight
+    # Existing clusters must finish every available read-only plan/preflight first.
+    while IFS= read -r module; do
+        [[ -n "$module" ]] || continue
+        if [[ "$module" == "agent-sandbox" ]]; then
+            just _sandbox-offline-preflight "$CLUSTER"
+        fi
+        if [[ -f "$OSDC_DEPLOY_SESSION/kubernetes-verified" ]]; then
+            just _deployment-plan prepare "$CLUSTER" "$module"
+        fi
+    done <<< "$MODULES"
+    export OSDC_FULL_DEPLOY=1
+    just deploy-base "$CLUSTER"
     export OSDC_SANDBOX_MAINTENANCE_HELD=1
 
-    # Deploy audit logging (after confirmation to avoid orphaned "started" entries)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
     DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy")
     trap 'deploy_log_finish cmd "$CLUSTER" "deploy" "$DEPLOY_LOG_START" failed' ERR
 
-    just deploy-base "$CLUSTER"
-
     MODULE_ARRAY=()
     while IFS= read -r module; do
-        if [[ -n "$module" ]]; then MODULE_ARRAY+=("$module"); fi
+        if [[ -n "$module" && "$module" != "agent-sandbox" ]]; then MODULE_ARRAY+=("$module"); fi
     done <<< "$MODULES"
+    if [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then MODULE_ARRAY+=(agent-sandbox); fi
+    # Restore dispatcher last, after all dependency updates.
     # Subcommands keep the operator's stdin, never the remaining module names.
     for module in "${MODULE_ARRAY[@]:-}"; do
         [[ -n "$module" ]] || continue
@@ -340,7 +347,7 @@ deploy-base cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
-    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
+    source "{{UPSTREAM}}/scripts/deploy-session.sh"
     REGION=$(uv run {{CFG}} "$CLUSTER" region)
     CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
     BUCKET=$(uv run {{CFG}} "$CLUSTER" state_bucket)
@@ -366,25 +373,8 @@ deploy-base cluster:
     fi
 
     echo ""
-    echo "━━━ modules/eks/terraform ━━━"
-    cd {{UPSTREAM}}/modules/eks/terraform
-    tofu init -reconfigure \
-        -backend-config="bucket=${BUCKET}" \
-        -backend-config="key=${CLUSTER}/base/terraform.tfstate" \
-        -backend-config="region=${STATE_REGION}" \
-        -backend-config="dynamodb_table=ciforge-terraform-locks"
-
-    # Planning is read-only. Confirm both the plan and disruptive base maintenance
-    # before draining; even a no-change plan is followed by Kubernetes/base updates.
-    set +e
-    eval tofu plan -lock-timeout=15m $TFVARS -out=tfplan -detailed-exitcode
-    PLAN_EXIT=$?
-    set -e
-    if [[ $PLAN_EXIT -ne 0 && $PLAN_EXIT -ne 2 ]]; then
-        rm -f tfplan
-        echo "Tofu plan failed before maintenance."
-        exit 1
-    fi
+    echo "Preparing an isolated base plan before maintenance..."
+    just _deployment-plan prepare "$CLUSTER" base
     echo "Base maintenance can scale existing sandbox dispatchers to zero and update their dependencies."
     echo "Submitters must stay paused; base-only deployment does not restore dispatcher admission."
     CANCEL_STATE="Cancelled before base maintenance."
@@ -395,15 +385,13 @@ deploy-base cluster:
     if [[ "$CONFIRM" == "yes" ]]; then
         echo "Plan and base maintenance auto-confirmed (OSDC_CONFIRM=yes)."
     elif [[ "$CONFIRM" == "no" ]]; then
-        rm -f tfplan
         echo "$CANCEL_STATE"
         exit 1
     else
         read -p "Apply this plan and perform base maintenance? [y/N] " -n 1 -r || REPLY=""
         echo
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            rm -f tfplan
-            echo "$CANCEL_STATE"
+                echo "$CANCEL_STATE"
             exit 1
         fi
     fi
@@ -414,12 +402,9 @@ deploy-base cluster:
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
     DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy-base")
     trap 'deploy_log_finish cmd "$CLUSTER" "deploy-base" "$DEPLOY_LOG_START" failed' ERR
-    if [[ $PLAN_EXIT -eq 2 ]]; then
-        tofu apply -lock-timeout=15m tfplan
-    else
-        echo "No Tofu changes. Skipping apply; continuing confirmed base maintenance."
-    fi
-    rm -f tfplan
+    just _agent-sandbox-drain-check "$CLUSTER" full verify
+    just _deployment-plan apply "$CLUSTER" base
+    export TF_DATA_DIR="$OSDC_DEPLOY_SESSION/plans/base/data"
 
     echo ""
     just _prepare-deploy-target "$CLUSTER"
@@ -478,7 +463,7 @@ deploy-module cluster module force="":
         export HELM_FORCE_UPGRADE=1
     fi
     CLUSTER="{{cluster}}"
-    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
+    source "{{UPSTREAM}}/scripts/deploy-session.sh"
     MODULE="{{module}}"
     export OSDC_CLUSTER="$CLUSTER"
     REGION=$(uv run "{{CFG}}" "$CLUSTER" region)
@@ -512,8 +497,20 @@ deploy-module cluster module force="":
     # Configure the target only after the offline gate, before any cluster operation.
     just _prepare-deploy-target "$CLUSTER"
 
-    if [[ "$MODULE" == "agent-sandbox" && "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" != "1" ]]; then
-        just _agent-sandbox-drain-check "$CLUSTER"
+    just _agent-sandbox-drain-check "$CLUSTER" full preflight
+    if [[ "$MODULE" == "agent-sandbox" ]]; then just _sandbox-offline-preflight "$CLUSTER"; fi
+    just _deployment-plan prepare "$CLUSTER" "$MODULE"
+    if [[ "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" != "1" ]]; then
+        echo "Module maintenance may stop sandbox; keep all producers paused until validation."
+        if [[ "${OSDC_CONFIRM:-ask}" != "yes" ]]; then
+            read -p "Apply the prepared module plan and maintain dependencies? [y/N] " -n 1 -r || REPLY=""
+            echo
+            [[ "${OSDC_CONFIRM:-ask}" != "no" && $REPLY =~ ^[Yy]$ ]] || exit 1
+        fi
+        just _agent-sandbox-drain-check "$CLUSTER" full
+        export OSDC_SANDBOX_MAINTENANCE_HELD=1
+    else
+        just _agent-sandbox-drain-check "$CLUSTER" full verify
     fi
 
     # Deploy audit logging — record start (command-level + module-level)
@@ -522,46 +519,11 @@ deploy-module cluster module force="":
     DEPLOY_LOG_MOD_START=$(deploy_log_start module "$CLUSTER" "$MODULE")
     trap 'deploy_log_finish cmd "$CLUSTER" "deploy-module-$MODULE" "$DEPLOY_LOG_CMD_START" failed; deploy_log_finish module "$CLUSTER" "$MODULE" "$DEPLOY_LOG_MOD_START" failed' ERR
 
-    # Phase 1: Terraform (if module has its own)
-    if [[ -f "$MODULE_DIR/terraform/main.tf" ]]; then
-        echo "  Applying terraform for $MODULE..."
-        BUCKET=$(uv run {{CFG}} "$CLUSTER" state_bucket)
-        cd "$MODULE_DIR/terraform"
-        tofu init -reconfigure \
-            -backend-config="bucket=${BUCKET}" \
-            -backend-config="key=${CLUSTER}/${MODULE}/terraform.tfstate" \
-            -backend-config="region=${STATE_REGION}" \
-            -backend-config="dynamodb_table=ciforge-terraform-locks"
-
-        # Modules get cluster_name and aws_region as minimum vars
-        # Suspend ERR trap — tofu plan returns exit code 2 for "changes detected"
-        trap - ERR
-        set +e
-        tofu plan -lock-timeout=15m \
-            -var="cluster_name=${CNAME}" \
-            -var="aws_region=${REGION}" \
-            -var="state_bucket=${BUCKET}" \
-            -var="cluster_id=${CLUSTER}" \
-            -out=tfplan -detailed-exitcode
-        PLAN_EXIT=$?
-        set -e
-        trap 'deploy_log_finish cmd "$CLUSTER" "deploy-module-$MODULE" "$DEPLOY_LOG_CMD_START" failed; deploy_log_finish module "$CLUSTER" "$MODULE" "$DEPLOY_LOG_MOD_START" failed' ERR
-
-        if [[ $PLAN_EXIT -eq 0 ]]; then
-            echo "  No changes. Skipping apply."
-            rm -f tfplan
-        elif [[ $PLAN_EXIT -eq 2 ]]; then
-            tofu apply -lock-timeout=15m tfplan
-            rm -f tfplan
-        else
-            rm -f tfplan
-            echo "  Tofu plan failed."
-            deploy_log_finish cmd "$CLUSTER" "deploy-module-$MODULE" "$DEPLOY_LOG_CMD_START" failed
-            deploy_log_finish module "$CLUSTER" "$MODULE" "$DEPLOY_LOG_MOD_START" failed
-            exit 1
-        fi
-        cd -
-    fi
+    just _deployment-plan apply "$CLUSTER" "$MODULE"
+    # Outputs stay in this transaction's private backend directory. The saved
+    # plan is hash-bound and apply-once, before module-specific scripts run.
+    export TF_DATA_DIR="$OSDC_DEPLOY_SESSION/plans/$MODULE/data"
+    mkdir -p "$TF_DATA_DIR"
 
     # Phase 2: Kubernetes resources (if module has them)
     if [[ -f "$MODULE_DIR/kubernetes/kustomization.yaml" ]]; then
@@ -576,6 +538,7 @@ deploy-module cluster module force="":
     fi
 
     echo "  Module $MODULE deployed."
+    if [[ "$MODULE" != "agent-sandbox" ]]; then echo "Sandbox maintenance remains paused until a validated dispatcher restore."; fi
 
     # Deploy audit logging — record successful completion
     trap - ERR
@@ -912,10 +875,12 @@ recycle-nodes cluster:
     export OSDC_UPSTREAM="{{UPSTREAM}}"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
     CLUSTER="{{cluster}}"
+    source "{{UPSTREAM}}/scripts/deploy-session.sh"
+    just _prepare-deploy-target "$CLUSTER"
     CNAME=$(uv run {{CFG}} "$CLUSTER" cluster_name)
 
     # Ensure kubectl is configured for the target cluster
-    just kubeconfig "$CLUSTER"
+    just _prepare-deploy-target "$CLUSTER"
 
     # Neither rollout status nor old dispatcher deletion proves that task Pods
     # or their runner callers are finished. No unguarded all-node deletion here.
@@ -2039,23 +2004,39 @@ _prepare-deploy-target cluster allow_missing='no':
     if [[ "{{allow_missing}}" == "yes" ]]; then FLAGS+=(--allow-missing); fi
     uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/scripts/python/deploy_target.py" "${FLAGS[@]}"
 
+[private]
+_deployment-plan command cluster module='base':
+    @uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/scripts/python/deployment_plan.py" "{{command}}" "{{cluster}}" "{{module}}"
+
+[private]
+_sandbox-offline-preflight cluster:
+    @uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/scripts/python/deployment_plan.py" preflight-sandbox "{{cluster}}"
+
 # Operator-owned drain barrier, independent of shared capacity admission.
 [private]
 _agent-sandbox-drain-check cluster kind='module' mode='check':
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{UPSTREAM}}/scripts/mise-activate.sh"
+    export OSDC_ROOT="{{ROOT}}" OSDC_UPSTREAM="{{UPSTREAM}}"
+    CNAME=$(uv run "{{CFG}}" "{{cluster}}" cluster_name)
+    REGION=$(uv run "{{CFG}}" "{{cluster}}" region)
+    FLAGS=(--cluster-id "{{cluster}}" --cluster-name "$CNAME" --region "$REGION")
+    if [[ "{{kind}}" == "full" ]]; then FLAGS+=(--allow-missing-cluster); fi
+    GATE="{{UPSTREAM}}/modules/agent-sandbox/scripts/python/drain_gate.py"
+    PRESENT=$(uv run --project "{{UPSTREAM}}" "$GATE" inspect "${FLAGS[@]}")
+    SELECTED=$(uv run "{{CFG}}" "{{cluster}}" modules)
     MODULE_DIR="{{ROOT}}/modules/agent-sandbox"
     [[ -d "$MODULE_DIR" ]] || MODULE_DIR="{{UPSTREAM}}/modules/agent-sandbox"
     if [[ ! -f "$MODULE_DIR/scripts/python/drain_gate.py" ]]; then
-        echo "ERROR: selected module has no drain gate: $MODULE_DIR; refusing unchecked deployment." >&2
-        exit 1
+        if [[ "$PRESENT" != "no" || $'\n'"$SELECTED"$'\n' == *$'\nagent-sandbox\n'* ]]; then
+            echo "ERROR: selected module has no drain gate; refusing unchecked deployment." >&2
+            exit 1
+        fi
     fi
-    CNAME=$(uv run "{{CFG}}" "{{cluster}}" cluster_name)
-    REGION=$(uv run "{{CFG}}" "{{cluster}}" region)
-    FLAGS=("{{mode}}" --cluster-id "{{cluster}}" --cluster-name "$CNAME" --region "$REGION")
-    if [[ "{{kind}}" == "full" ]]; then FLAGS+=(--allow-missing-cluster); fi
-    uv run --project "{{UPSTREAM}}" "$MODULE_DIR/scripts/python/drain_gate.py" "${FLAGS[@]}"
+    # Execute the public protocol consistently for deployment AND rehearsal.
+    if [[ "{{mode}}" == "inspect" ]]; then echo "$PRESENT"; exit 0; fi
+    uv run --project "{{UPSTREAM}}" "$GATE" "{{mode}}" "${FLAGS[@]}"
 
 # Paused producers, existing synchronous client left running, dispatcher only.
 rehearse-agent-sandbox-drain cluster:
@@ -2063,12 +2044,11 @@ rehearse-agent-sandbox-drain cluster:
     set -euo pipefail
     source "{{UPSTREAM}}/scripts/mise-activate.sh"
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
+    export OSDC_ROOT="{{ROOT}}" OSDC_UPSTREAM="{{UPSTREAM}}"
     CLUSTER="{{cluster}}"
-    source "{{UPSTREAM}}/scripts/deploy-kubeconfig.sh"
+    source "{{UPSTREAM}}/scripts/deploy-session.sh"
     just _prepare-deploy-target "$CLUSTER"
-    CNAME=$(uv run "{{CFG}}" "$CLUSTER" cluster_name)
-    REGION=$(uv run "{{CFG}}" "$CLUSTER" region)
-    uv run --project "{{UPSTREAM}}" "{{UPSTREAM}}/modules/agent-sandbox/scripts/python/drain_gate.py" rehearse --cluster-id "$CLUSTER" --cluster-name "$CNAME" --region "$REGION"
+    just _agent-sandbox-drain-check "$CLUSTER" module rehearse
 
 # Run all tests across the project
 test:
@@ -2344,9 +2324,13 @@ integration-test cluster *args:
     ROOT="{{ROOT}}"
     CLUSTER="{{cluster}}"
 
-    # Ensure kubectl is configured for the target cluster
     export CLUSTERS_YAML="{{CLUSTERS_YAML}}"
-    just kubeconfig "$CLUSTER"
+    # Parse pins before AWS, kubeconfig writes or any staging cleanup.
+    uv run "$UPSTREAM/integration-tests/scripts/python/run.py" --cluster-id "$CLUSTER" \
+        --clusters-yaml "$CLUSTERS_YAML" --upstream-dir "$UPSTREAM" --root-dir "$ROOT" {{args}} --validate-only
+    export OSDC_ROOT="$ROOT" OSDC_UPSTREAM="$UPSTREAM"
+    source "$UPSTREAM/scripts/deploy-session.sh"
+    just _prepare-deploy-target "$CLUSTER"
 
     export OSDC_ROOT="${ROOT}"
     export OSDC_UPSTREAM="${UPSTREAM}"
@@ -2354,7 +2338,7 @@ integration-test cluster *args:
     NO_PROXY="${NO_PROXY:-},.eks.amazonaws.com" no_proxy="${no_proxy:-},.eks.amazonaws.com" \
         uv run "${UPSTREAM}/integration-tests/scripts/python/run.py" \
             --cluster-id "$CLUSTER" \
-            --clusters-yaml "{{CLUSTERS_YAML}}" \
+            --clusters-yaml "$CLUSTERS_YAML" \
             --upstream-dir "${UPSTREAM}" \
             --root-dir "${ROOT}" \
             {{args}}

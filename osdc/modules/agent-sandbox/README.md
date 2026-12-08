@@ -747,10 +747,17 @@ This change uses only local worker/response slots. There is no capacity budget f
 shared ledger, Pod UID, inventory RBAC or namespace-wide 429 guarantee. Readiness
 checks only local drain state. No full-load lossless rolling claim is made.
 
-Before a module/full/base update, pause **all** submitters externally and collect
+Before a module/full/base update, establish a single maintainer across CI and all
+manual hosts through validation. A local per-target lock enforces same-host ownership;
+it is not a distributed lock. Then pause **all** submitters externally and collect
 asynchronous results. Set `OSDC_SANDBOX_SUBMITTERS_PAUSED=yes` to acknowledge that
 operator action. The independent `drain_gate.py` checks actual Pods, including orphan
-and terminating dispatcher Pods. It rejects live versions without the drain protocol;
+and terminating dispatcher Pods. It waits for Deployment observed generation and
+controlled ReplicaSet desired/observed zero before the final physical-resource check.
+Rehearsal follows old ReplicaSets/templates, including Pods created after the initial
+UID snapshot. Every query consumes the same monotonic deadline; expired empty reads
+cannot pass. Nonzero warm pools are rejected before stopping this zero-pool workflow.
+It rejects live versions without the drain protocol;
 finish their requests and responses before removing them. For supported versions,
 maintenance scales dispatcher to zero and waits for its actual Pods, Claims,
 Sandboxes and task Pods to disappear before any proxy/base/Tofu mutation. No shared
@@ -760,14 +767,20 @@ only after every module and caller dependency is validated.
 Full/base always inspect the verified live target, even when the candidate configuration
 removes `agent-sandbox`. Removing a module from `clusters.yaml` does not uninstall it.
 Residual namespace/Pods/Claims must not bypass maintenance or trigger automatic node
-recycling. A missing selected consumer drain gate fails closed; upgrade the override
+recycling. Full deployment rejects removing an installed sandbox from desired modules
+as an implicit retirement, before stopping it; there is no silent zero-replica success. A missing selected consumer drain gate fails closed; upgrade the override
 rather than treating an unperformed check as success.
 
 Direct `deploy-base` performs read-only inventory/legacy/admission preflight and Tofu
 planning before it asks for approval of both the plan and disruptive base maintenance.
 Rejecting the plan, EOF or a planning error does not scale dispatcher or apply changes.
 A no-change Tofu plan still requires confirmation because Kubernetes/base dependencies
-are updated afterwards. Approved base-only maintenance intentionally leaves dispatcher
+are updated afterwards. Full also prepares existing module plans and validates model/render
+settings before its final base confirmation; isolated TF_DATA_DIR and absolute hash-bound
+plan files prevent another target overwriting the confirmed plan. A full plan that
+changes base outputs is rejected before draining rather than applying downstream
+plans compiled from old outputs: use confirmed base-only maintenance, keep producers
+paused, then prepare a new full/module update against the changed base. Approved base-only maintenance intentionally leaves dispatcher
 stopped until a separately validated module restore. If full deployment already drained
 after its own confirmation, cancelling a nested base step keeps that confirmed maintenance
 paused; it does not claim the earlier drain was undone.
@@ -777,7 +790,14 @@ Use `OSDC_SANDBOX_SUBMITTERS_PAUSED=yes just deploy-module <cluster> agent-sandb
 or delete a namespace as a substitute for draining callers and tasks.
 
 The candidate-client entry accepts
-`just integration-test <staging> --sandbox-action-ref GraceGuo98/ci-infra/osdc/modules/agent-sandbox/action@<40-character-SHA>`.
+`just integration-test <staging> --skip-drain --skip-smoke --skip-compactor --sandbox-action-ref GraceGuo98/ci-infra/osdc/modules/agent-sandbox/action@<40-character-SHA>`.
+This selects the client for ordinary short canaries; it is **not** the in-flight
+acceptance harness. Do not run the orchestration after starting an acceptance caller:
+even without pool clearing it can close stale canary PRs. Prepare an independent,
+explicitly authorized caller with the fixed action SHA and an approved multi-minute
+workload first. Keep that caller and its runner outside cleanup/cancellation throughout
+the rehearsal. The ordinary CI canary now pins the current repository/SHA, but its
+short requests do not prove cross-restart delivery.
 This operation requires separate authorization for its staging/workflow/test-PR effects.
 Start a synchronous, permitted multi-minute workload with expected output files, using
 that pinned client. Pause other submitters; once it is demonstrably running for at
@@ -856,12 +876,31 @@ Secret-backed data sources (ClickHouse, Grafana, CloudWatch) should be exposed a
 **vetted MCP servers** that hold the secrets and expose only specific tools — the
 same principle as the proxies, at a finer grain than a whole-host allowlist.
 
+### Target identity and recovery limits
+
+Supported entrypoints snapshot configuration and pin the original base-state EKS ARN,
+endpoint, CA and creation identity. A candidate rename or backend mapping cannot turn
+an existing logical target into an implicit first install. An actually empty state and
+missing EKS require a separately verified `OSDC_EXPECTED_EKS_ARN` from the operator.
+Use `just bootstrap` only for state infrastructure; do not erase an existing state to
+make a migration look new. Replacement/adoption is outside ordinary A maintenance.
+
+If state is partial, Kubernetes authorization is not established, a legacy version is
+still alive, or a nonzero warm pool exists, normal deployment fails before disruptive
+steps. Recovery requires separately authorized work: verify account/region/ARN and
+backend ownership using read-only evidence, collect all caller results, then review a
+specific IAM/bootstrap/retirement plan with the infrastructure maintainer. Re-run normal
+identity/preflight checks afterwards. A does not supply a skip-inventory or ignore-state
+flag, and this document does not authorize cluster repair.
+
 ### Review hardening boundaries
 
 Diagnostics use a bounded queue and a raw daemon writer. Saturation can drop diagnostic
 messages; it cannot block result delivery or drain coordination. Diagnostics use stderr;
 the serialized pre-execution audit uses stdout, a bounded queue and a two-second
-acknowledgement deadline (cancelled earlier by drain). An unacknowledged audit refuses
+acknowledgement deadline (cancelled earlier by drain). Slot reservation alone is
+not an execution commitment: while audit is pending, a request can still receive
+an explicit pre-worker draining refusal; no worker has started. An unacknowledged audit refuses
 the task and releases admission, without starting a worker. A blocked sink cannot
 spawn unbounded writer threads or mix diagnostic fragments into audit records.
 A failed Claim CREATE performs one finite ownership GET and UID-conditional DELETE
@@ -881,6 +920,10 @@ on the shared operator kubeconfig lock. Shared writers still serialize, with a
 `set -e`-safe wait counter and no age-based lock stealing; after a crash that cannot
 run EXIT cleanup, verify the owner before manually removing an orphan lock.
 AWS credential renewal remains separate; use a valid session for the whole upgrade.
+The deployment job is limited to 110 minutes within a 120-minute role session, and
+the from-zero dispatcher startup watch is 10 minutes; rehearsal retains its own
+shared drain deadline. Slow/failed maintenance remains paused, never reported as
+a completed lossless rollout.
 
 The merge queue uses a protected `osdc-sandbox-maintenance` human review, bound to
 cluster, full candidate SHA, workflow run and attempt. Reviewers must pause all

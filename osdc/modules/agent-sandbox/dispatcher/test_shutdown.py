@@ -657,7 +657,15 @@ def test_production_shutdown_budgets_and_probes(rendered, monkeypatch):
     )
     assert watch
     seconds = int(watch[1]) * {"s": 1, "m": 60, "h": 3600}[watch[2]]
-    assert seconds >= 2 * pod["terminationGracePeriodSeconds"] + 300
+    # Ordinary deployment has already drained and observed controllers at zero.
+    # This watch budgets new startup, not two overlapping old drain generations.
+    assert 300 <= seconds <= 900
+    script = (MODULE / "deploy.sh").read_text()
+    assert script.index('_agent-sandbox-drain-check "$CLUSTER" full verify') < script.index("# --- Build + push")
+    workflow = yaml.safe_load((MODULE.parents[2] / ".github/workflows/_osdc-deploy.yml").read_text())
+    job = workflow["jobs"]["deploy"]
+    credentials = next(step for step in job["steps"] if step.get("id") == "aws-credentials")
+    assert job["timeout-minutes"] * 60 < credentials["with"]["role-duration-seconds"]
 
 
 @pytest.mark.parametrize("response_first", [False, True])
@@ -1006,11 +1014,28 @@ def test_startup_sigterm_deadline_covers_a_never_released_startup_gate(tmp_path,
             proc.wait(timeout=3)
 
 
-def test_full_audit_pipe_refuses_before_worker_and_releases_all_slots(tmp_path):
+@pytest.mark.parametrize("during_drain", [False, True])
+def test_full_audit_pipe_refuses_before_worker_and_releases_all_slots(tmp_path, during_drain):
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer, (tmp_path / "log").open("w+") as log:
+        bootstrap = BOOTSTRAP
+        if during_drain:
+            bootstrap = bootstrap.replace(
+                "root = Path(sys.argv[2])",
+                "\n".join(
+                    [
+                        "root = Path(sys.argv[2])",
+                        "original_audit_write = http_api.diagnostics._audit.write",
+                        "def observed_audit_write(data):",
+                        '    (root / "audit.entered").touch()',
+                        "    return original_audit_write(data)",
+                        "http_api.diagnostics._audit.write = observed_audit_write",
+                        "http_api.diagnostics.audit = lambda message, **kw: http_api.diagnostics._audit.record(message, timeout=30, **kw)",
+                    ]
+                ),
+            )
         proc = subprocess.Popen(
-            [sys.executable, "-u", "-c", BOOTSTRAP, str(MODULE / "dispatcher"), str(tmp_path)],
+            [sys.executable, "-u", "-c", bootstrap, str(MODULE / "dispatcher"), str(tmp_path)],
             env={**os.environ, "PORT": "0", "DRAIN_TIMEOUT_SECONDS": "3", "DRAIN_SETTLE_SECONDS": ".1"},
             stdout=writer,
             stderr=log,
@@ -1027,10 +1052,24 @@ def test_full_audit_pipe_refuses_before_worker_and_releases_all_slots(tmp_path):
                 pass
             finally:
                 os.set_blocking(writer.fileno(), True)
-            assert request(port, "/run", b'{"wait":false}')[0] == 503
+            if during_drain:
+                responses = []
+                requester = threading.Thread(
+                    target=lambda: responses.append(request(port, "/run", b'{"wait":false}')), daemon=True
+                )
+                requester.start()
+                wait_until(lambda: (tmp_path / "audit.entered").exists(), proc)
+                proc.send_signal(signal.SIGTERM)
+                requester.join(3)
+                assert not requester.is_alive()
+                assert responses[0][0] == 503
+                assert json.loads(responses[0][1])["code"] == "dispatcher_draining"
+            else:
+                assert request(port, "/run", b'{"wait":false}')[0] == 503
             assert not (tmp_path / "rpc.entered").exists()
-            wait_until(lambda: json.loads(request(port, "/healthz")[1])["in_flight"] == 0, proc)
-            proc.send_signal(signal.SIGTERM)
+            if not during_drain:
+                wait_until(lambda: json.loads(request(port, "/healthz")[1])["in_flight"] == 0, proc)
+                proc.send_signal(signal.SIGTERM)
             assert proc.wait(timeout=3) == 0
         finally:
             if proc.poll() is None:

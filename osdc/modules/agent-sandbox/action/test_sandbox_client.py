@@ -902,3 +902,18 @@ def test_refusal_framing_is_independent_of_json(status, framing):
     assert complete == (framing == "complete-invalid-json")
     if framing == "complete-invalid-json":
         assert payload == {}
+
+
+def test_complete_429_does_not_depend_on_json_recursion(monkeypatch):
+    import urllib.error
+
+    message = email.parser.Parser().parsestr("Content-Length: 2\n")
+    error = urllib.error.HTTPError("http://fixture/run", 429, "full", message, io.BytesIO(b"{}"))
+
+    def nested(*a, **kw):
+        raise RecursionError("nested JSON")
+
+    monkeypatch.setattr(sandbox_client.json, "loads", nested)
+    payload, complete = sandbox_client._error_payload(error)
+    assert payload == {}
+    assert complete

@@ -17,17 +17,29 @@ from pathlib import Path
 sys.path.insert(0, str(Path(os.environ.get("OSDC_UPSTREAM", Path(__file__).resolve().parents[4])) / "scripts/python"))
 
 from deploy_target import target
+from sandbox_token import normalize_token
 from validate_upgrade import legacy_pods
 
 ROOT = "/api/v1/namespaces/ai-sandbox"
 CLAIMS = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ai-sandbox/sandboxclaims"
+REPLICASETS = "/apis/apps/v1/namespaces/ai-sandbox/replicasets"
+POOLS = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ai-sandbox/sandboxwarmpools"
 SANDBOXES = "/apis/agents.x-k8s.io/v1beta1/namespaces/ai-sandbox/sandboxes"
 
 
 class Kubectl:
+    deadline = None
+    clock = staticmethod(time.monotonic)
+
+    def timeout(self):
+        remaining = 60 if self.deadline is None else self.deadline - self.clock()
+        if remaining <= 0:
+            raise TimeoutError("drain deadline exceeded; keep submitters paused")
+        return min(60, remaining)
+
     def __call__(self, path):
         answer = subprocess.run(
-            ["kubectl", "get", "--raw", path], capture_output=True, text=True, check=True, timeout=60
+            ["kubectl", "get", "--raw", path], capture_output=True, text=True, check=True, timeout=self.timeout()
         )
         value = json.loads(answer.stdout)
         if value.get("metadata", {}).get("continue"):
@@ -40,7 +52,7 @@ class Kubectl:
             capture_output=True,
             text=True,
             check=True,
-            timeout=60,
+            timeout=self.timeout(),
         )
         return json.loads(answer.stdout) if answer.stdout.strip() else None
 
@@ -80,7 +92,7 @@ def verify_token(api):
     if not template:
         return
     secret = api.optional("secret", "sandboxd-token")
-    token = b"".join(base64.b64decode((secret or {}).get("data", {}).get("token", ""), validate=True).split())
+    token = normalize_token(base64.b64decode((secret or {}).get("data", {}).get("token", ""), validate=True))
     if not token:
         raise ValueError("restore the original sandboxd-token before upgrading an existing installation")
     expected = "--auth-token-sha256=" + hashlib.sha256(token).hexdigest()
@@ -88,10 +100,56 @@ def verify_token(api):
         raise ValueError("token/template mismatch requires coordinated credential maintenance")
 
 
-def check(api, *, paused, rehearse=False, preflight=False, deadline=2700, clock=time.monotonic, sleep=time.sleep):
+def owned(object_, uid):
+    return any(o.get("uid") == uid and o.get("controller") for o in object_["metadata"].get("ownerReferences", []))
+
+
+def template(object_):
+    import copy
+
+    value = copy.deepcopy(object_["spec"]["template"])
+    value.get("metadata", {}).get("labels", {}).pop("pod-template-hash", None)
+    return value
+
+
+def controller_empty(object_):
+    # A successful scale request is not controller observation. Both desired and
+    # observed state must be zero, including all controlled ReplicaSets.
+    return (
+        object_["spec"].get("replicas", 1) == 0
+        and object_.get("status", {}).get("observedGeneration", -1) >= object_["metadata"]["generation"]
+        and all(object_.get("status", {}).get(k, 0) == 0 for k in ("replicas", "readyReplicas", "availableReplicas"))
+    )
+
+
+def dispatcher_sets(api, deployment):
+    return [
+        r
+        for r in api(REPLICASETS)
+        if r["metadata"].get("labels", {}).get("app") == "sandbox-dispatcher"
+        or (deployment and owned(r, deployment["metadata"]["uid"]))
+    ]
+
+
+def check(
+    api, *, paused, rehearse=False, preflight=False, verify=False, deadline=2700, clock=time.monotonic, sleep=time.sleep
+):
+    end = clock() + deadline
+    api.deadline, api.clock = end, clock
+
+    def remaining():
+        value = end - clock()
+        if value <= 0:
+            raise TimeoutError(
+                "old task/response/controller drain incomplete: keep submitters paused and dependencies intact"
+            )
+        return min(60, value)
+
+    remaining()
     if api.optional("namespace", "ai-sandbox") is None:
         if rehearse:
             raise ValueError("no dispatcher to rehearse")
+        remaining()
         return
     live = inventory(api)
     old = dispatchers(live[0])
@@ -100,57 +158,100 @@ def check(api, *, paused, rehearse=False, preflight=False, deadline=2700, clock=
             "active legacy Pods remain, including terminating Pods: pause submitters, finish and collect all requests/responses before removing them"
         )
     verify_token(api)
+    if api.optional("crd", "sandboxwarmpools.extensions.agents.x-k8s.io") and any(
+        p["spec"].get("replicas") != 0 for p in api(POOLS)
+    ):
+        raise ValueError(
+            "nonzero warm pool is unsupported by this maintenance procedure; drain/retire its members separately before stopping dispatcher"
+        )
     deployment = api.optional("deployment", "sandbox-dispatcher")
-    if not old and not live[1] and not live[2] and not deployment and not live[0] and not rehearse:
-        return  # empty first installation has nothing to drain
+    sets = dispatcher_sets(api, deployment)
+    if not any(live) and not deployment and not sets and not rehearse:
+        remaining()
+        return
     if not paused:
         raise ValueError(
             "pause ALL submitters externally, collect async results, then set OSDC_SANDBOX_SUBMITTERS_PAUSED=yes"
         )
     if preflight:
-        return  # admission/legacy/token/inventory checks only; no scale or restart
+        remaining()
+        return
     old_uids = {p["metadata"]["uid"] for p in old}
-    end = clock() + deadline
+    old_sets = {r["metadata"]["uid"] for r in sets}
+    initial_template = template(deployment) if deployment else None
     if rehearse:
-        if not old:
+        if not old or not deployment:
             raise ValueError("no supported dispatcher Pods to rehearse")
         subprocess.run(
             ["kubectl", "rollout", "restart", "deployment/sandbox-dispatcher", "-n", "ai-sandbox"],
             check=True,
-            timeout=60,
+            timeout=remaining(),
         )
-    elif deployment:
+    elif deployment and not verify:
         subprocess.run(
             ["kubectl", "scale", "deployment/sandbox-dispatcher", "-n", "ai-sandbox", "--replicas=0"],
             check=True,
-            timeout=60,
+            timeout=remaining(),
         )
     while True:
+        remaining()
+        current = api.optional("deployment", "sandbox-dispatcher")
+        if deployment and current and current["metadata"]["uid"] != deployment["metadata"]["uid"]:
+            raise ValueError("dispatcher Deployment identity changed during maintenance")
+        sets = dispatcher_sets(api, current or deployment)
+        allowed_new = set()
+        if rehearse and current and template(current) != initial_template:
+            allowed_new = {
+                r["metadata"]["uid"]
+                for r in sets
+                if r["metadata"]["uid"] not in old_sets and template(r) == template(current)
+            }
+        previous = [r for r in sets if r["metadata"]["uid"] not in allowed_new]
+        controllers_done = all(controller_empty(r) for r in previous)
+        if rehearse:
+            controllers_done = (
+                controllers_done
+                and bool(allowed_new)
+                and current["status"].get("observedGeneration", -1) >= current["metadata"]["generation"]
+            )
+        elif current:
+            controllers_done = controllers_done and controller_empty(current)
+        # Query physical resources LAST, after controller observation. A newly
+        # created old-generation Pod is still old even if absent from the snapshot.
         pods, claims, sandboxes = inventory(api)
-        # Every actual old UID must disappear. For maintenance, no active
-        # dispatcher may remain, even if its Deployment was already deleted.
         active = [p for p in pods if p.get("status", {}).get("phase") not in {"Succeeded", "Failed"}]
-        old_present = old_uids.intersection(p["metadata"]["uid"] for p in pods)
-        pending = any(p["metadata"].get("labels", {}).get("app") == "sandbox-task" for p in active)
-        if not rehearse:
-            pending = pending or bool(dispatchers(pods))
-        if not old_present and not pending and not claims and not sandboxes:
-            break
-        if clock() >= end:
-            raise TimeoutError("old task/response/Pod drain incomplete: keep submitters paused and dependencies intact")
-        sleep(0.5)
-    if rehearse:
-        # Availability is checked separately from the old-UID barrier. Client
-        # result/file receipt still needs the independent pinned workflow evidence.
-        subprocess.run(
-            ["kubectl", "rollout", "status", "deployment/sandbox-dispatcher", "-n", "ai-sandbox", "--timeout=85m"],
-            check=True,
+        dispatcher_pending = any(
+            p["metadata"]["uid"] in old_uids or not any(owned(p, uid) for uid in allowed_new) for p in dispatchers(pods)
         )
+        pending = dispatcher_pending or any(
+            p["metadata"].get("labels", {}).get("app") == "sandbox-task" for p in active
+        )
+        remaining()  # an expired empty response must never become success
+        if controllers_done and not pending and not claims and not sandboxes:
+            break
+        if verify:
+            raise ValueError("maintenance no longer quiescent; refusing dependency changes")
+        sleep(min(1, remaining()))
+    if rehearse:
+        subprocess.run(
+            [
+                "kubectl",
+                "rollout",
+                "status",
+                "deployment/sandbox-dispatcher",
+                "-n",
+                "ai-sandbox",
+                f"--timeout={int(end - clock())}s",
+            ],
+            check=True,
+            timeout=max(0.001, end - clock()),
+        )
+        remaining()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "rehearse", "preflight", "inspect"])
+    parser.add_argument("command", choices=["check", "rehearse", "preflight", "inspect", "verify"])
     parser.add_argument("--cluster-id", required=True)
     parser.add_argument("--cluster-name", required=True)
     parser.add_argument("--region", required=True)
@@ -175,6 +276,7 @@ def main():
             paused=os.environ.get("OSDC_SANDBOX_SUBMITTERS_PAUSED") == "yes",
             rehearse=args.command == "rehearse",
             preflight=args.command == "preflight",
+            verify=args.command == "verify",
         )
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         print(f"ERROR: standalone drain gate failed: {exc}", file=sys.stderr)

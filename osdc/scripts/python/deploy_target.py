@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from deployment_session import bind_target
+
 
 def describe(name, region):
     result = subprocess.run(
@@ -64,7 +66,15 @@ def verify(cluster):
 
 def target(cluster_id, name, region, *, prepare=False, allow_missing=False):
     path = private_context(cluster_id)
+    verified = (
+        Path(os.environ["OSDC_DEPLOY_SESSION"]) / "kubernetes-verified"
+        if os.environ.get("OSDC_DEPLOY_SESSION")
+        else None
+    )
+    if verified is not None:
+        verified.unlink(missing_ok=True)
     cluster = describe(name, region)
+    bind_target(cluster_id, name, region, cluster)
     if cluster is None:
         if allow_missing:
             return False
@@ -96,6 +106,8 @@ def target(cluster_id, name, region, *, prepare=False, allow_missing=False):
             env=env,
         )
     verify(cluster)
+    if verified is not None:
+        verified.touch()
     return True
 
 

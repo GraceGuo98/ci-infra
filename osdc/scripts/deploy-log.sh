@@ -126,6 +126,7 @@ _deploy_log_gather_metadata() {
 # Write (create-or-update) a ConfigMap with the given key=value pairs.
 # Args: <configmap-name> <key=value>...
 _deploy_log_write_configmap() {
+  if [[ -n "${OSDC_DEPLOY_SESSION:-}" && ! -f "$OSDC_DEPLOY_SESSION/kubernetes-verified" ]]; then return 0; fi
   local cm_name="$1"
   shift
 
@@ -183,6 +184,7 @@ _deploy_log_json_entry() {
 # Append a JSONL line to a history ConfigMap, trimming to _DEPLOY_LOG_HISTORY_MAX.
 # Args: <configmap-name> <json-line>
 _deploy_log_append_history() {
+  if [[ -n "${OSDC_DEPLOY_SESSION:-}" && ! -f "$OSDC_DEPLOY_SESSION/kubernetes-verified" ]]; then return 0; fi
   local cm_name="$1" new_line="$2"
 
   # Read existing history (empty string if ConfigMap doesn't exist yet)

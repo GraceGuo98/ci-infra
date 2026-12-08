@@ -498,7 +498,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
             return
 
-        # One line per admitted task, so who dispatched what is answerable from the pod
+        # A reserved slot is not an execution commitment: audit can still refuse
+        # before the worker starts, including when drain begins during this wait.
+        # One audit line identifies the request so its caller is answerable from the pod
         # log rather than only from the claim that has since been deleted. Input files
         # are recorded by digest, which is what a caller can check its own copies against.
         files = "".join(f"; input {f.name} {len(f.data)} bytes sha256:{f.sha256}" for f in inputs)

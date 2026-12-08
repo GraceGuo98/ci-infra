@@ -64,7 +64,7 @@ def authorize(repository, run_id, attempt, sha, cluster, environment):
 
 def configured_sandbox(path, cluster):
     config = yaml.safe_load(Path(path).read_text())
-    modules = config["clusters"][cluster]["modules"]
+    modules = config["clusters"][cluster].get("modules", [])
     if not isinstance(modules, list) or any(not isinstance(module, str) for module in modules):
         raise ValueError("invalid selected module list")
     return "agent-sandbox" in modules

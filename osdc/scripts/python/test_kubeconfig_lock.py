@@ -33,6 +33,7 @@ if name=='first':
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "TMPDIR": str(tmp_path),
+        "KUBECONFIG": str(tmp_path / "config"),
         "TEST_LOCK_ROOT": str(tmp_path),
     }
     first = subprocess.Popen(
@@ -47,7 +48,7 @@ if name=='first':
         wait_for(lambda: (tmp_path / "first").exists(), first)
         second = subprocess.Popen(
             ["bash", str(SCRIPT), "--name", "second"],
-            env={**env, "WRITER": "second"},
+            env={**env, "WRITER": "second", "TMPDIR": str(tmp_path / "another-tmp")},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -55,15 +56,36 @@ if name=='first':
         time.sleep(0.15)
         assert second.poll() is None, second.communicate()
         assert not (tmp_path / "second").exists()
-        assert (tmp_path / "osdc-kubeconfig.lock").is_dir()
+        assert (tmp_path / "config.osdc-lock").is_dir()
         (tmp_path / "release").touch()
         assert first.wait(timeout=8) == 0, first.communicate()
         assert second.wait(timeout=8) == 0, second.communicate()
         assert (tmp_path / "second").exists()
-        assert not (tmp_path / "osdc-kubeconfig.lock").exists()
+        assert not (tmp_path / "config.osdc-lock").exists()
     finally:
         (tmp_path / "release").touch()
         for process in (first, second):
             if process is not None and process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+def test_bootstrap_audit_does_not_touch_default_kubernetes_endpoint(tmp_path):
+    kubectl = tmp_path / "kubectl"
+    record = tmp_path / "unexpected-call"
+    kubectl.write_text(f'#!/bin/sh\ntouch "{record}"\nexit 97\n')
+    kubectl.chmod(0o755)
+    source = SCRIPT.parent / "deploy-log.sh"
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            f'source "{source}"; start=$(deploy_log_start cmd bootstrap deploy); deploy_log_finish cmd bootstrap deploy "$start" failed; echo "$start"',
+        ],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "OSDC_DEPLOY_SESSION": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip().isdigit()
+    assert not record.exists()

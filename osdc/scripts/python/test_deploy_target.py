@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import deploy_target as target
@@ -13,6 +14,8 @@ CONFIG = {"clusters": [{"cluster": {"server": CLUSTER["endpoint"], "certificate-
 
 @pytest.fixture
 def context(tmp_path, monkeypatch):
+    monkeypatch.setattr(target, "bind_target", lambda *a: None)
+    monkeypatch.setenv("OSDC_DEPLOY_SESSION", str(tmp_path))
     path = tmp_path / "private"
     path.touch()
     monkeypatch.setenv("KUBECONFIG", str(path))
@@ -91,6 +94,7 @@ def test_failed_selection_does_not_read_or_write_old_context(context, monkeypatc
     with pytest.raises(subprocess.CalledProcessError):
         target.target("id", "new", "region", prepare=True)
     assert [a[0] for a in calls] == ["aws", "aws"]
+    assert not (context.parent / "kubernetes-verified").exists()
 
 
 def test_prepare_and_verify_or_verified_absent_bootstrap(context, monkeypatch):
@@ -105,10 +109,12 @@ def test_prepare_and_verify_or_verified_absent_bootstrap(context, monkeypatch):
 
     monkeypatch.setattr(target.subprocess, "run", run)
     assert target.target("id", "new", "region", prepare=True)
+    assert (context.parent / "kubernetes-verified").exists()
     assert [a[0] for a in calls] == ["aws", "aws", "kubectl"]
     assert calls[1][-2:] == ["--kubeconfig", str(context)]
     monkeypatch.setattr(target, "describe", lambda *a: None)
     assert target.target("id", "new", "region", allow_missing=True) is False
+    assert not (context.parent / "kubernetes-verified").exists()
     with pytest.raises(ValueError, match="does not exist"):
         target.target("id", "new", "region")
 
@@ -190,7 +196,9 @@ else:
                 subprocess.Popen(
                     [
                         sys.executable,
-                        target.__file__,
+                        "-c",
+                        "import sys;sys.path.insert(0,sys.argv.pop(1));import deploy_target as t;t.bind_target=lambda *a:None;sys.exit(t.main())",
+                        str(Path(target.__file__).parent),
                         "prepare",
                         "--cluster-id",
                         name,

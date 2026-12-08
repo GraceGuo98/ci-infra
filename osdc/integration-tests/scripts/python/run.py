@@ -307,6 +307,9 @@ def parse_args() -> argparse.Namespace:
         help="Target GitHub org key from arc-runners.additional_orgs (e.g. 'meta-pytorch'). "
         "Defaults to the cluster's primary org (the pytorch/pytorch-canary path).",
     )
+    parser.add_argument(
+        "--validate-only", action="store_true", help="Validate CLI arguments without external operations"
+    )
     args = parser.parse_args()
     from phases import validate_sandbox_action_ref
 
@@ -333,6 +336,8 @@ def main():
     )
 
     args = parse_args()
+    if args.validate_only is True:
+        return 0
 
     logging.basicConfig(
         level=logging.INFO,
