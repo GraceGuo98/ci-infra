@@ -52,6 +52,18 @@ def inventory(api):
     return pods, claims, sandboxes
 
 
+def installed(api):
+    """Candidate module removal does not uninstall a live sandbox namespace.
+
+    Inventory even an empty namespace: unreadable/partial resources cannot prove
+    a safe absence. This is conservative for residual, empty installations.
+    """
+    if api.optional("namespace", "ai-sandbox") is None:
+        return False
+    inventory(api)
+    return True
+
+
 def dispatchers(pods):
     return [
         p
@@ -76,7 +88,7 @@ def verify_token(api):
         raise ValueError("token/template mismatch requires coordinated credential maintenance")
 
 
-def check(api, *, paused, rehearse=False, deadline=2700, clock=time.monotonic, sleep=time.sleep):
+def check(api, *, paused, rehearse=False, preflight=False, deadline=2700, clock=time.monotonic, sleep=time.sleep):
     if api.optional("namespace", "ai-sandbox") is None:
         if rehearse:
             raise ValueError("no dispatcher to rehearse")
@@ -95,6 +107,8 @@ def check(api, *, paused, rehearse=False, deadline=2700, clock=time.monotonic, s
         raise ValueError(
             "pause ALL submitters externally, collect async results, then set OSDC_SANDBOX_SUBMITTERS_PAUSED=yes"
         )
+    if preflight:
+        return  # admission/legacy/token/inventory checks only; no scale or restart
     old_uids = {p["metadata"]["uid"] for p in old}
     end = clock() + deadline
     if rehearse:
@@ -136,7 +150,7 @@ def check(api, *, paused, rehearse=False, deadline=2700, clock=time.monotonic, s
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "rehearse"])
+    parser.add_argument("command", choices=["check", "rehearse", "preflight", "inspect"])
     parser.add_argument("--cluster-id", required=True)
     parser.add_argument("--cluster-name", required=True)
     parser.add_argument("--region", required=True)
@@ -147,14 +161,20 @@ def main():
             args.cluster_id,
             args.cluster_name,
             args.region,
-            allow_missing=args.allow_missing_cluster and args.command == "check",
+            allow_missing=args.allow_missing_cluster and args.command != "rehearse",
         )
         if not present:
+            if args.command == "inspect":
+                print("no")
             return 0  # proven new EKS, no kubectl read/write against another context
+        if args.command == "inspect":
+            print("yes" if installed(Kubectl()) else "no")
+            return 0
         check(
             Kubectl(),
             paused=os.environ.get("OSDC_SANDBOX_SUBMITTERS_PAUSED") == "yes",
             rehearse=args.command == "rehearse",
+            preflight=args.command == "preflight",
         )
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         print(f"ERROR: standalone drain gate failed: {exc}", file=sys.stderr)

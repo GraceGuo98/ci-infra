@@ -62,8 +62,12 @@ For each queued candidate:
 4. The approval job and reusable deploy job both verify the current run metadata and
    [GitHub review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run).
    Missing reviews, rejected receipts, bots, wrong environments and stale SHA/run/attempt
-   receipts cannot emit `paused=yes`. The reusable job checks before obtaining AWS
-   credentials. Configurations without the sandbox module need no sandbox receipt.
+   receipts cannot emit `paused=yes`. The reusable job checks the provided receipt before obtaining AWS
+   credentials. It then checks live state after obtaining read-only cluster access:
+   a candidate configuration without the module is not proof of uninstallation.
+   A live sandbox namespace/resources still require approval; unreadable inventory
+   or a missing consumer drain gate stops deployment. Only a verified empty target
+   with no configured sandbox needs no receipt.
 5. `just deploy` selects a private target kubeconfig, verifies its EKS endpoint and CA,
    checks actual old Pods, scales supported dispatchers to zero, and waits for Pods,
    Claims and Sandboxes before base changes. Failed checks/deployment keep producers

@@ -757,6 +757,21 @@ Sandboxes and task Pods to disappear before any proxy/base/Tofu mutation. No sha
 ConfigMap is created or required. Query failures stop deployment. Resume submitters
 only after every module and caller dependency is validated.
 
+Full/base always inspect the verified live target, even when the candidate configuration
+removes `agent-sandbox`. Removing a module from `clusters.yaml` does not uninstall it.
+Residual namespace/Pods/Claims must not bypass maintenance or trigger automatic node
+recycling. A missing selected consumer drain gate fails closed; upgrade the override
+rather than treating an unperformed check as success.
+
+Direct `deploy-base` performs read-only inventory/legacy/admission preflight and Tofu
+planning before it asks for approval of both the plan and disruptive base maintenance.
+Rejecting the plan, EOF or a planning error does not scale dispatcher or apply changes.
+A no-change Tofu plan still requires confirmation because Kubernetes/base dependencies
+are updated afterwards. Approved base-only maintenance intentionally leaves dispatcher
+stopped until a separately validated module restore. If full deployment already drained
+after its own confirmation, cancelling a nested base step keeps that confirmed maintenance
+paused; it does not claim the earlier drain was undone.
+
 Use `OSDC_SANDBOX_SUBMITTERS_PAUSED=yes just deploy-module <cluster> agent-sandbox`
 (or `just deploy <cluster>` for coordinated full maintenance). Do not recycle nodes
 or delete a namespace as a substitute for draining callers and tasks.
@@ -861,8 +876,11 @@ Selection, authorization, configuration and identity errors stop before mutation
 only an explicit EKS `ResourceNotFoundException` permits the first-install exemption.
 After creating EKS the identity is verified again before Kubernetes/base deployment.
 The operator's shared current-context is never a fallback, and temporary contexts
-are removed on exit. AWS renewal and generic kubeconfig-lock changes remain separate;
-use a valid credential session for the entire controlled upgrade.
+are removed on exit. Private files initialize directly with AWS and do not contend
+on the shared operator kubeconfig lock. Shared writers still serialize, with a
+`set -e`-safe wait counter and no age-based lock stealing; after a crash that cannot
+run EXIT cleanup, verify the owner before manually removing an orphan lock.
+AWS credential renewal remains separate; use a valid session for the whole upgrade.
 
 The merge queue uses a protected `osdc-sandbox-maintenance` human review, bound to
 cluster, full candidate SHA, workflow run and attempt. Reviewers must pause all

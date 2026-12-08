@@ -63,16 +63,38 @@ def verify(cluster):
 
 
 def target(cluster_id, name, region, *, prepare=False, allow_missing=False):
-    private_context(cluster_id)
+    path = private_context(cluster_id)
     cluster = describe(name, region)
     if cluster is None:
         if allow_missing:
             return False
         raise ValueError("target EKS cluster does not exist")
     if prepare:
-        # Existing recipe owns its locking wrapper. A failed selection is fatal;
-        # the old shared context is never consulted or inherited.
-        subprocess.run(["just", "kubeconfig", cluster_id], check=True, timeout=120)
+        # This deployment tree owns the file. Other deployments have different
+        # files, so the shared operator kubeconfig lock is irrelevant here.
+        env = dict(os.environ)
+        for key in ("NO_PROXY", "no_proxy"):
+            env[key] = env.get(key, "") + ",.eks.amazonaws.com"
+        subprocess.run(
+            [
+                "aws",
+                "eks",
+                "update-kubeconfig",
+                "--name",
+                name,
+                "--region",
+                region,
+                "--alias",
+                name,
+                "--kubeconfig",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=120,
+            env=env,
+        )
     verify(cluster)
     return True
 

@@ -88,6 +88,7 @@ def test_invalid_context_is_rejected_before_api(monkeypatch, repository, run, at
 def test_cli_emits_pause_only_after_review(tmp_path, monkeypatch, enabled, approved):
     config = tmp_path / "clusters.yaml"
     config.write_text(yaml.safe_dump({"clusters": {"staging": {"modules": ["agent-sandbox"] if enabled else []}}}))
+    monkeypatch.setattr(policy, "live_installation", lambda *a: False)
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     for key, value in {
@@ -126,7 +127,7 @@ def test_modules_fail_closed_and_api_pages_are_complete(tmp_path, monkeypatch):
     config = tmp_path / "bad"
     config.write_text("clusters: {staging: {modules: agent-sandbox}}")
     with pytest.raises(ValueError, match="module list"):
-        policy.requires_maintenance(config, "staging")
+        policy.configured_sandbox(config, "staging")
     calls = []
 
     def run(args, **kw):
@@ -136,3 +137,41 @@ def test_modules_fail_closed_and_api_pages_are_complete(tmp_path, monkeypatch):
     monkeypatch.setattr(policy.subprocess, "run", run)
     assert policy.api("owner/repo", "123/approvals", pages=True) == [[REVIEW]]
     assert calls[0][-2:] == ["--paginate", "--slurp"]
+
+
+@pytest.mark.parametrize("command_result", ["yes", "no", "broken"])
+def test_live_inspection_uses_fail_closed_deployment_recipe(monkeypatch, command_result):
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(stdout=command_result)
+
+    monkeypatch.setattr(policy.subprocess, "run", run)
+    if command_result == "broken":
+        with pytest.raises(ValueError, match="live sandbox"):
+            policy.live_installation("staging")
+    else:
+        assert policy.live_installation("staging") == (command_result == "yes")
+    assert calls == [["just", "_agent-sandbox-drain-check", "staging", "full", "inspect"]]
+
+
+@pytest.mark.parametrize("review_only", [False, True])
+def test_module_removed_cannot_remove_maintenance_authorization(tmp_path, monkeypatch, review_only):
+    config = tmp_path / "clusters.yaml"
+    config.write_text("clusters: {staging: {modules: []}}")
+    monkeypatch.setattr(policy, "live_installation", lambda *a: True)
+    monkeypatch.setattr(
+        policy.sys,
+        "argv",
+        ["policy", "--cluster", "staging", "--clusters-yaml", str(config), "--approval-environment", policy.ENVIRONMENT]
+        + (["--review-only"] if review_only else []),
+    )
+    for key in ("GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA"):
+        monkeypatch.setenv(key, "fixture")
+
+    def authorize(*a):
+        raise ValueError("missing human approval")
+
+    monkeypatch.setattr(policy, "authorize", authorize)
+    assert policy.main() == 1

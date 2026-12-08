@@ -87,7 +87,7 @@ jobs:
         working-directory: osdc
         env:
           GH_TOKEN: ${{ github.token }}
-        run: uv run scripts/python/verify_sandbox_maintenance.py --cluster meta-staging-aws-ue1 --approval-environment osdc-sandbox-maintenance
+        run: uv run scripts/python/verify_sandbox_maintenance.py --review-only --cluster meta-staging-aws-ue1 --approval-environment osdc-sandbox-maintenance
 
   deploy-fast:
     needs: [changes, sandbox-maintenance]

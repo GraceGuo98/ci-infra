@@ -81,16 +81,16 @@ def test_failed_selection_does_not_read_or_write_old_context(context, monkeypatc
 
     def run(args, **kw):
         calls.append(args)
-        if args[0] == "aws":
+        if args[1:3] == ["eks", "describe-cluster"]:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"cluster": CLUSTER}))
-        if args[:2] == ["just", "kubeconfig"]:
+        if args[1:3] == ["eks", "update-kubeconfig"]:
             raise subprocess.CalledProcessError(42, args)
         pytest.fail("must not read old config or operate on Kubernetes after selection failure")
 
     monkeypatch.setattr(target.subprocess, "run", run)
     with pytest.raises(subprocess.CalledProcessError):
         target.target("id", "new", "region", prepare=True)
-    assert [a[0] for a in calls] == ["aws", "just"]
+    assert [a[0] for a in calls] == ["aws", "aws"]
 
 
 def test_prepare_and_verify_or_verified_absent_bootstrap(context, monkeypatch):
@@ -99,12 +99,14 @@ def test_prepare_and_verify_or_verified_absent_bootstrap(context, monkeypatch):
     def run(args, **kw):
         calls.append(args)
         return SimpleNamespace(
-            returncode=0, stdout=json.dumps({"cluster": CLUSTER}) if args[0] == "aws" else json.dumps(CONFIG)
+            returncode=0,
+            stdout=json.dumps({"cluster": CLUSTER}) if args[1:3] == ["eks", "describe-cluster"] else json.dumps(CONFIG),
         )
 
     monkeypatch.setattr(target.subprocess, "run", run)
     assert target.target("id", "new", "region", prepare=True)
-    assert [a[0] for a in calls] == ["aws", "just", "kubectl"]
+    assert [a[0] for a in calls] == ["aws", "aws", "kubectl"]
+    assert calls[1][-2:] == ["--kubeconfig", str(context)]
     monkeypatch.setattr(target, "describe", lambda *a: None)
     assert target.target("id", "new", "region", allow_missing=True) is False
     with pytest.raises(ValueError, match="does not exist"):
@@ -153,3 +155,71 @@ CLUSTER=other bash -euc 'source "$1"; printf "%s\\n" "$KUBECONFIG"' _ "{script}"
     assert parent != other
     assert all(not Path(path).exists() for path in (parent, other))
     assert shared.read_text() == "operator context"
+
+
+def test_two_private_targets_ignore_shared_lock_and_initialize_concurrently(tmp_path):
+    import os
+    import sys
+
+    (tmp_path / "osdc-kubeconfig.lock").mkdir()
+    aws = tmp_path / "aws"
+    aws.write_text(f"""#!{sys.executable}
+import json,os,sys,time
+from pathlib import Path
+name=sys.argv[sys.argv.index('--name')+1]
+identity={{'name':name,'endpoint':'https://'+name+'.invalid','certificateAuthority':{{'data':'ca'}}}}
+if sys.argv[2]=='describe-cluster': print(json.dumps({{'cluster':identity}}))
+else:
+    root=Path(os.environ['TEST_ROOT'])
+    (root/(name+'-started')).touch()
+    while not all((root/(n+'-started')).exists() for n in ('one','two')): time.sleep(0.02)
+    Path(sys.argv[sys.argv.index('--kubeconfig')+1]).write_text(json.dumps({{'clusters':[{{'cluster':{{'server':identity['endpoint'],'certificate-authority-data':'ca'}}}}]}}))
+""")
+    aws.chmod(0o755)
+    kubectl = tmp_path / "kubectl"
+    kubectl.write_text(
+        f"#!{sys.executable}\nimport os\nfrom pathlib import Path\nprint(Path(os.environ['KUBECONFIG']).read_text())\n"
+    )
+    kubectl.chmod(0o755)
+    processes = []
+    try:
+        for name in ("one", "two"):
+            config = tmp_path / name
+            config.touch()
+            processes.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        target.__file__,
+                        "prepare",
+                        "--cluster-id",
+                        name,
+                        "--cluster-name",
+                        name,
+                        "--region",
+                        "fixture",
+                    ],
+                    env={
+                        **os.environ,
+                        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                        "KUBECONFIG": str(config),
+                        "OSDC_DEPLOY_KUBECONFIG_CLUSTER": name,
+                        "TEST_ROOT": str(tmp_path),
+                        "TMPDIR": str(tmp_path),
+                    },
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=10)
+            assert process.returncode == 0, stdout + stderr
+        assert (tmp_path / "osdc-kubeconfig.lock").is_dir()
+    finally:
+        for name in ("one", "two"):
+            (tmp_path / (name + "-started")).touch()
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait()

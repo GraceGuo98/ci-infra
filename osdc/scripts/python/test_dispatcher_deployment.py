@@ -86,15 +86,18 @@ import json
 args=sys.argv[1:]
 if args[:2]==['config','view']:
     print(Path(os.environ['KUBECONFIG']).read_text()); sys.exit(0)
-if os.environ.get('INSTALLED_A'):
+if os.environ.get('INSTALLED_A') or os.environ.get('RESIDUAL_CLAIM'):
     with Path({str(calls)!r}).open('a') as out: out.write('kubectl '+' '.join(args)+'\\n')
     if args[0]=='scale':
         Path({str(consumer / "scaled")!r}).touch(); sys.exit(0)
     if args[:2]==['get','--raw']:
+        if os.environ.get('INVENTORY_FAIL'): sys.exit(42)
         pods=[] if Path({str(consumer / "scaled")!r}).exists() else json.loads(Path({str(consumer / "old-pod.json")!r}).read_text())
-        print(json.dumps({{'items':pods if args[-1].endswith('/pods') else []}})); sys.exit(0)
+        items=pods if args[-1].endswith('/pods') and os.environ.get('INSTALLED_A') else []
+        if args[-1].endswith('/sandboxclaims') and os.environ.get('RESIDUAL_CLAIM'): items=[{{'metadata':{{'name':'pending'}}}}]
+        print(json.dumps({{'items':items}})); sys.exit(0)
     if args[0]=='get' and args[1] in ('namespace','deployment','crd','sandboxtemplate'):
-        if args[1] in ('namespace','deployment'): print(json.dumps({{'kind':args[1]}}))
+        if args[1]=='namespace' or (args[1]=='deployment' and os.environ.get('INSTALLED_A')) or (args[1]=='crd' and os.environ.get('RESIDUAL_CLAIM')): print(json.dumps({{'kind':args[1]}}))
         sys.exit(0)
 if os.environ.get('LIVE_SANDBOX_DEPLOYMENT') and sys.argv[1:3]==['get','namespace']:
 
@@ -116,14 +119,37 @@ else:
         + """
 import json
 if sys.argv[1:3]==['s3api','head-bucket']: sys.exit(0)
+if sys.argv[1:3]==['eks','update-kubeconfig']:
+    if os.environ.get('FAIL_TARGET_KUBECONFIG'): sys.exit(42)
+    name=sys.argv[sys.argv.index('--name')+1]
+    Path(sys.argv[sys.argv.index('--kubeconfig')+1]).write_text(json.dumps({'clusters':[{'cluster':{'server':'https://'+name+'.invalid','certificate-authority-data':'fixture-ca'}}]}))
+    sys.exit(0)
 if sys.argv[1:3]==['eks','describe-cluster']:
     name=sys.argv[sys.argv.index('--name')+1]
     print(json.dumps({'cluster':{'name':name,'endpoint':'https://'+name+'.invalid','certificateAuthority':{'data':'fixture-ca'}}})); sys.exit(0)
 marker.write_text('aws'); sys.exit(97)
 """,
     )
-    for name in ("tofu", "helm", "docker"):
+    stub(
+        "tofu",
+        common
+        + f"""
+with Path({str(calls)!r}).open('a') as out: out.write('tofu '+' '.join(sys.argv[1:])+'\\n')
+if os.environ.get('READ_ONLY_PLAN') and sys.argv[1] in ('init','plan'):
+    if sys.argv[1]=='plan':
+        sys.exit(int(os.environ.get('PLAN_EXIT','2')))
+    sys.exit(0)
+marker.write_text('tofu'); sys.exit(97)
+""",
+    )
+    for name in ("helm", "docker"):
         stub(name, common + f"marker.write_text({name!r});sys.exit(97)\n")
+
+    def declare_gate():
+        scripts = module / "scripts/python"
+        scripts.mkdir(parents=True, exist_ok=True)
+        for name in ("drain_gate.py", "validate_upgrade.py"):
+            shutil.copy2(ROOT / "modules/agent-sandbox/scripts/python" / name, scripts / name)
 
     def declare_validator():
         validator = module / "scripts/python/validate_quota.py"
@@ -139,6 +165,7 @@ marker.write_text('aws'); sys.exit(97)
         config_name="clusters.yaml",
         working_directory=None,
         input_text=None,
+        upstream=None,
         **env,
     ):
         manifest.write_text(yaml.safe_dump_all(docs))
@@ -169,8 +196,10 @@ marker.write_text('aws'); sys.exit(97)
         )
         command = [entry] + ([] if entry == "validate-agent-sandbox-quota" else [cluster])
         command += (["agent-sandbox"] if entry == "deploy-module" else []) + list(args)
+        selected_options = options.copy()
+        selected_options[selected_options.index("UPSTREAM") + 1] = str(upstream or ROOT)
         return subprocess.run(
-            options
+            selected_options
             + ["--set", "CLUSTERS_YAML", str(config)]
             + (["--working-directory", str(working_directory)] if working_directory else [])
             + command,
@@ -203,12 +232,13 @@ marker.write_text('aws'); sys.exit(97)
         "options": options,
         "tools": tools,
         "declare_validator": declare_validator,
+        "declare_gate": declare_gate,
     }
 
 
 def test_full_deploy_skips_configured_recycling_with_sandbox(deployment):
     h = deployment
-    h["module"].mkdir(parents=True)
+    h["declare_gate"]()
     deploy = h["module"] / "deploy.sh"
     deploy.write_text("#!/bin/sh\nexit 0\n")
     deploy.chmod(0o755)
@@ -237,7 +267,7 @@ def test_explicit_all_node_recycle_refuses_installed_sandbox(deployment):
 
 def test_a_module_reading_stdin_cannot_consume_the_next_module_name(deployment):
     h = deployment
-    h["module"].mkdir(parents=True)
+    h["declare_gate"]()
     first = h["module"] / "deploy.sh"
     first.write_text("#!/bin/sh\nread answer || :\nexit 0\n")
     first.chmod(0o755)
@@ -253,7 +283,7 @@ def test_a_module_reading_stdin_cannot_consume_the_next_module_name(deployment):
 
 def test_full_deploy_module_query_failure_is_not_a_successful_skip(deployment):
     h = deployment
-    h["module"].mkdir(parents=True)
+    h["declare_gate"]()
     script = h["module"] / "deploy.sh"
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o755)
@@ -266,8 +296,11 @@ def test_full_deploy_module_query_failure_is_not_a_successful_skip(deployment):
 def test_direct_base_deploy_has_online_barrier_before_base_mutations():
     text = (ROOT / "justfile").read_text()
     block = text[text.index("deploy-base cluster:") : text.index("deploy-module cluster")]
-    assert block.index('just _agent-sandbox-drain-check "$CLUSTER" full') < block.index("DEPLOY_LOG_START=")
-    assert block.index('just _agent-sandbox-drain-check "$CLUSTER" full') < block.index("tofu init")
+    assert block.index('just _agent-sandbox-drain-check "$CLUSTER" full preflight') < block.index("tofu init")
+    assert block.index('just _agent-sandbox-drain-check "$CLUSTER" full\n') < block.index("tofu apply")
+    assert block.index("Apply this plan and perform base maintenance?") < block.index(
+        'just _agent-sandbox-drain-check "$CLUSTER" full\n'
+    )
 
 
 @pytest.mark.parametrize("entry", ["deploy", "deploy-base"])
@@ -302,7 +335,8 @@ def test_workflow_review_then_real_full_deploy_of_installed_a(deployment, tmp_pa
     assert parent["deploy-fast"]["with"]["sandbox_maintenance_environment"] == "osdc-sandbox-maintenance"
     steps = deploy["steps"]
     index = next(i for i, s in enumerate(steps) if s.get("id") == "sandbox-maintenance")
-    assert index < next(i for i, s in enumerate(steps) if s.get("name") == "Configure AWS credentials")
+    review_index = next(i for i, s in enumerate(steps) if s.get("id") == "maintenance-review")
+    assert review_index < next(i for i, s in enumerate(steps) if s.get("name") == "Configure AWS credentials") < index
     deployment_step = next(s for s in steps if s.get("run", "").startswith("just deploy"))
     assert deployment_step["env"]["OSDC_SANDBOX_SUBMITTERS_PAUSED"] == "${{ steps.sandbox-maintenance.outputs.paused }}"
     assert '"$CLUSTER"' in steps[index]["run"]
@@ -320,7 +354,7 @@ def test_workflow_review_then_real_full_deploy_of_installed_a(deployment, tmp_pa
     )
     gh.chmod(0o755)
     verification = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", steps[index]["run"]],
+        ["bash", "-e", "-o", "pipefail", "-c", steps[review_index]["run"]],
         cwd=ROOT,
         env={
             **os.environ,
@@ -351,6 +385,36 @@ def test_workflow_review_then_real_full_deploy_of_installed_a(deployment, tmp_pa
     module = h["module"] / "deploy.sh"
     module.write_text("#!/bin/sh\nexit 0\n")
     module.chmod(0o755)
+    config_result = h["run"]("show", cluster=cluster)
+    assert config_result.returncode == 0
+    live_output = tmp_path / "live-output"
+    live_env = {
+        **os.environ,
+        "PATH": f"{h['tools']}:{os.environ['PATH']}",
+        "CLUSTER": cluster,
+        "TARGET_NAME": cluster,
+        "OSDC_ROOT": str(h["consumer"]),
+        "OSDC_UPSTREAM": str(ROOT),
+        "CLUSTERS_YAML": str(h["consumer"] / "clusters.yaml"),
+        "APPROVAL_ENVIRONMENT": "osdc-sandbox-maintenance",
+        "GITHUB_OUTPUT": str(live_output),
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_SHA": sha,
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "INSTALLED_A": "1",
+    }
+    live_check = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", steps[index]["run"]],
+        cwd=ROOT,
+        env=live_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert live_check.returncode == 0, live_check.stdout + live_check.stderr
+    assert live_output.read_text() == "paused=yes\n"
+    assert not h["mutations"].exists()
     done = h["run"](
         "deploy",
         cluster=cluster,
@@ -363,3 +427,108 @@ def test_workflow_review_then_real_full_deploy_of_installed_a(deployment, tmp_pa
     assert calls.index("kubectl scale deployment/sandbox-dispatcher") < calls.index("deploy-base")
     assert "DEPLOYMENT COMPLETE" in done.stdout
     assert (h["consumer"] / "scaled").exists()
+
+
+@pytest.mark.parametrize("entry", ["deploy", "deploy-base"])
+@pytest.mark.parametrize("objects", ["pod", "claim", "unreadable"])
+def test_removed_module_still_blocks_dependency_changes(deployment, entry, objects):
+    h = deployment
+    done = h["run"](
+        entry,
+        modules=[],
+        INSTALLED_A="1" if objects != "claim" else "",
+        RESIDUAL_CLAIM="1" if objects == "claim" else "",
+        INVENTORY_FAIL="1" if objects == "unreadable" else "",
+    )
+    assert done.returncode != 0, done.stdout + done.stderr
+    assert not h["mutations"].exists()
+    assert "tofu " not in h["calls"].read_text()
+    assert "deploy-base" not in h["calls"].read_text()
+    assert "pause ALL" in done.stderr or "returned non-zero" in done.stderr
+
+
+@pytest.mark.parametrize("entry", ["deploy", "deploy-base"])
+def test_missing_consumer_gate_fails_closed(deployment, entry):
+    h = deployment
+    h["module"].mkdir(parents=True)
+    (h["module"] / "deploy.sh").write_text("#!/bin/sh\nexit 0\n")
+    done = h["run"](entry, OSDC_SANDBOX_SUBMITTERS_PAUSED="yes", INSTALLED_A="1")
+    assert done.returncode != 0
+    assert "selected module has no drain gate" in done.stderr
+    assert not h["mutations"].exists()
+    assert "tofu " not in h["calls"].read_text()
+
+
+@pytest.mark.parametrize(("plan_exit", "confirmation"), [("2", "n\n"), ("0", "n\n"), ("2", None), ("1", None)])
+def test_direct_base_cancel_or_plan_failure_never_scales_or_applies(deployment, tmp_path, plan_exit, confirmation):
+    h = deployment
+    # Real recipe, with its plan working directory isolated from the user's files.
+    upstream = tmp_path / "base-upstream"
+    (upstream / "modules/eks/terraform").mkdir(parents=True)
+    (upstream / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+    (upstream / "modules/agent-sandbox").symlink_to(ROOT / "modules/agent-sandbox", target_is_directory=True)
+    done = h["run"](
+        "deploy-base",
+        modules=[],
+        upstream=upstream,
+        INSTALLED_A="1",
+        READ_ONLY_PLAN="1",
+        PLAN_EXIT=plan_exit,
+        OSDC_SANDBOX_SUBMITTERS_PAUSED="yes",
+        OSDC_CONFIRM="ask",
+        input_text=confirmation,
+    )
+    assert done.returncode != 0, done.stdout + done.stderr
+    calls = h["calls"].read_text()
+    assert "tofu init" in calls
+    assert "tofu plan" in calls
+    assert "kubectl scale" not in calls
+    assert "tofu apply" not in calls
+    assert not h["mutations"].exists()
+    assert not (h["consumer"] / "scaled").exists()
+    if plan_exit != "1":
+        assert "Cancelled before base maintenance" in done.stdout
+
+
+@pytest.mark.parametrize("objects", ["pod", "claim", "unreadable", "missing-gate"])
+def test_reusable_workflow_checks_live_state_after_config_removal(deployment, tmp_path, objects):
+    h = deployment
+    cluster = "meta-staging-aws-ue1"
+    if objects != "missing-gate":
+        h["declare_gate"]()
+    else:
+        h["module"].mkdir(parents=True)
+    assert h["run"]("show", modules=[], cluster=cluster).returncode == 0
+    workflow = yaml.safe_load((ROOT.parent / ".github/workflows/_osdc-deploy.yml").read_text())
+    step = next(s for s in workflow["jobs"]["deploy"]["steps"] if s.get("id") == "sandbox-maintenance")
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "PATH": f"{h['tools']}:{os.environ['PATH']}",
+        "CLUSTER": cluster,
+        "OSDC_ROOT": str(h["consumer"]),
+        "OSDC_UPSTREAM": str(ROOT),
+        "CLUSTERS_YAML": str(h["consumer"] / "clusters.yaml"),
+        "APPROVAL_ENVIRONMENT": "",
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "INSTALLED_A": "1" if objects != "claim" else "",
+        "RESIDUAL_CLAIM": "1" if objects == "claim" else "",
+        "INVENTORY_FAIL": "1" if objects == "unreadable" else "",
+    }
+    done = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode != 0, done.stdout + done.stderr
+    assert not output.exists()
+    assert not h["mutations"].exists()
+    assert "tofu " not in h["calls"].read_text()
+    assert "kubectl scale" not in h["calls"].read_text()

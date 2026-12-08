@@ -178,3 +178,45 @@ def test_full_deploy_new_cluster_probe_requires_verified_absence(monkeypatch, ex
     monkeypatch.setattr(gate, "target", target)
     monkeypatch.setattr(gate, "Kubectl", lambda: pytest.fail("no inventory before identity check"))
     assert gate.main() == (1 if exists else 0)
+
+
+@pytest.mark.parametrize("resource", ["empty-namespace", "pod", "claim", "absent"])
+def test_live_presence_does_not_depend_on_candidate_modules(pod, resource):
+    api = API(pod if resource == "pod" else None)
+    if resource == "claim":
+        api.claims = [{"metadata": {"name": "pending"}}]
+    if resource == "absent":
+        api.objects = {}
+    assert gate.installed(api) == (resource != "absent")
+
+
+def test_preflight_validates_but_never_scales(pod, monkeypatch):
+    api = API(pod)
+    api.objects[("deployment", "sandbox-dispatcher")] = {"kind": "Deployment"}
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: pytest.fail("preflight must not mutate"))
+    gate.check(api, paused=True, preflight=True)
+    with pytest.raises(ValueError, match="pause ALL"):
+        gate.check(api, paused=False, preflight=True)
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_cli_inspection_is_read_only(monkeypatch, capsys, present):
+    monkeypatch.setattr(
+        gate.sys,
+        "argv",
+        [
+            "gate",
+            "inspect",
+            "--cluster-id",
+            "fixture",
+            "--cluster-name",
+            "fixture",
+            "--region",
+            "region",
+            "--allow-missing-cluster",
+        ],
+    )
+    monkeypatch.setattr(gate, "target", lambda *a, **kw: present)
+    monkeypatch.setattr(gate, "Kubectl", API)
+    assert gate.main() == 0
+    assert capsys.readouterr().out.strip() == ("yes" if present else "no")

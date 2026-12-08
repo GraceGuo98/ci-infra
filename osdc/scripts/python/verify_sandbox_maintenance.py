@@ -62,7 +62,7 @@ def authorize(repository, run_id, attempt, sha, cluster, environment):
         raise ValueError(f"pause submitters and collect results, then approve {ENVIRONMENT} with comment: {expected}")
 
 
-def requires_maintenance(path, cluster):
+def configured_sandbox(path, cluster):
     config = yaml.safe_load(Path(path).read_text())
     modules = config["clusters"][cluster]["modules"]
     if not isinstance(modules, list) or any(not isinstance(module, str) for module in modules):
@@ -70,14 +70,38 @@ def requires_maintenance(path, cluster):
     return "agent-sandbox" in modules
 
 
+def live_installation(cluster):
+    # The recipe verifies the private target and uses the same selected gate as
+    # deployment. A missing consumer gate, failed inventory or bad output is fatal.
+    answer = subprocess.run(
+        ["just", "_agent-sandbox-drain-check", cluster, "full", "inspect"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=240,
+    ).stdout.strip()
+    if answer not in {"yes", "no"}:
+        raise ValueError("invalid live sandbox inventory result")
+    return answer == "yes"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cluster", required=True)
-    parser.add_argument("--clusters-yaml", default="clusters.yaml")
+    parser.add_argument("--clusters-yaml", default=os.environ.get("CLUSTERS_YAML", "clusters.yaml"))
+    parser.add_argument(
+        "--review-only", action="store_true", help="Pre-AWS review validation only; never a live-state exemption"
+    )
     parser.add_argument("--approval-environment", default="")
     args = parser.parse_args()
     try:
-        paused = requires_maintenance(args.clusters_yaml, args.cluster)
+        configured = configured_sandbox(args.clusters_yaml, args.cluster)
+        if args.review_only:
+            # The protected staging approval is required even after module removal.
+            paused = bool(args.approval_environment) or configured
+        else:
+            live = live_installation(args.cluster)  # do not short-circuit on candidate config
+            paused = live or configured
         if paused:
             authorize(
                 os.environ["GITHUB_REPOSITORY"],

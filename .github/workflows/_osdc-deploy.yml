@@ -82,13 +82,13 @@ jobs:
         if: ${{ !inputs.skip_lint_test }}
         run: just test
 
-      - name: Verify sandbox maintenance authorization
-        id: sandbox-maintenance
+      - name: Verify provided sandbox maintenance review
+        id: maintenance-review
         env:
           GH_TOKEN: ${{ github.token }}
           CLUSTER: ${{ inputs.cluster }}
           APPROVAL_ENVIRONMENT: ${{ inputs.sandbox_maintenance_environment }}
-        run: uv run scripts/python/verify_sandbox_maintenance.py --cluster "$CLUSTER" --approval-environment "$APPROVAL_ENVIRONMENT"
+        run: uv run scripts/python/verify_sandbox_maintenance.py --review-only --cluster "$CLUSTER" --approval-environment "$APPROVAL_ENVIRONMENT"
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@b47578312673ae6fa5b5096b330d9fbac3d116df # v4.2.1
@@ -96,6 +96,18 @@ jobs:
           role-to-assume: ${{ inputs.use_lf_credentials && secrets.LF_AWS_DEPLOY_ROLE_ARN || format('arn:aws:iam::{0}:role/{1}', secrets.META_AWS_ACC_ID, secrets.META_AWS_DEPLOY_ROLE) }}
           aws-region: us-west-1
           role-duration-seconds: 7200
+
+      - name: Verify live sandbox maintenance authorization
+        id: sandbox-maintenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLUSTER: ${{ inputs.cluster }}
+          APPROVAL_ENVIRONMENT: ${{ inputs.sandbox_maintenance_environment }}
+        run: |
+          set -euo pipefail
+          source scripts/deploy-kubeconfig.sh
+          just _prepare-deploy-target "$CLUSTER" yes
+          uv run scripts/python/verify_sandbox_maintenance.py --cluster "$CLUSTER" --approval-environment "$APPROVAL_ENVIRONMENT"
 
       # Register QEMU binfmt handlers so `docker build --platform linux/arm64`
       # works on an amd64 runner. The base deploy builds image-cache-janitor

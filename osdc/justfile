@@ -212,6 +212,8 @@ deploy cluster:
     echo "FULL DEPLOYMENT: $CLUSTER ($CNAME)"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo ""
+    echo "This maintenance may stop an existing sandbox, even if removed from the module list."
+    echo "Pause all submitters and collect results first; admission stays paused until validation."
     echo "Modules:"
     printf '%s\n' "$MODULES" | sed '/^$/d; s/^/  - /'
     echo ""
@@ -230,10 +232,10 @@ deploy cluster:
     # Select the target before the online pre-mutation barrier.
     just _prepare-deploy-target "$CLUSTER" yes
 
-    if [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
-        just _agent-sandbox-drain-check "$CLUSTER" full
-        export OSDC_SANDBOX_MAINTENANCE_HELD=1
-    fi
+    # Desired modules do not describe what is still installed on this target.
+    SANDBOX_INSTALLED=$(just _agent-sandbox-drain-check "$CLUSTER" full inspect)
+    just _agent-sandbox-drain-check "$CLUSTER" full
+    export OSDC_SANDBOX_MAINTENANCE_HELD=1
 
     # Deploy audit logging (after confirmation to avoid orphaned "started" entries)
     source "{{UPSTREAM}}/scripts/deploy-log.sh"
@@ -252,9 +254,14 @@ deploy cluster:
         OSDC_SELECTED_MODULES="$MODULES" just deploy-module "$CLUSTER" "$module"
     done
 
+    if [[ "$SANDBOX_INSTALLED" == "yes" && $'\n'"$MODULES"$'\n' != *$'\nagent-sandbox\n'* ]]; then
+        echo "Sandbox was removed from desired modules but is still installed; maintenance leaves dispatcher stopped."
+        echo "Validate an explicit restore or retirement procedure before resuming submitters."
+    fi
+
     # Recycle Karpenter nodes if configured (e.g., staging — ensures fresh userData/AMI)
     RECYCLE=$(uv run {{CFG}} "$CLUSTER" recycle_karpenter_nodes false)
-    if [ "$RECYCLE" = "true" ] && [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
+    if [ "$RECYCLE" = "true" ] && { [[ "$SANDBOX_INSTALLED" == "yes" ]] || [[ $'\n'"$MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; }; then
         echo "Skipping automatic node recycling: agent-sandbox tasks and their callers require coordinated maintenance."
         RECYCLE=false
     fi
@@ -352,20 +359,11 @@ deploy-base cluster:
 
     just _prepare-deploy-target "$CLUSTER" yes
 
-    # Direct base-only updates must use the same pre-mutation sandbox barrier as
-    # full deployment. They intentionally leave admission paused until the module
-    # deployment completes; no caller/proxy dependency is recycled underneath tasks.
+    # Read-only preflight always inspects the live target, including when the
+    # candidate module list no longer contains agent-sandbox. No scale before plan.
     if [[ "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" != "1" ]]; then
-        BASE_MODULES=$(uv run "{{CFG}}" "$CLUSTER" modules)
-        if [[ $'\n'"$BASE_MODULES"$'\n' == *$'\nagent-sandbox\n'* ]]; then
-            just _agent-sandbox-drain-check "$CLUSTER" full
-        fi
+        just _agent-sandbox-drain-check "$CLUSTER" full preflight
     fi
-
-    # Deploy audit logging (after preflight to avoid orphaned "started" entries)
-    source "{{UPSTREAM}}/scripts/deploy-log.sh"
-    DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy-base")
-    trap 'deploy_log_finish cmd "$CLUSTER" "deploy-base" "$DEPLOY_LOG_START" failed' ERR
 
     echo ""
     echo "━━━ modules/eks/terraform ━━━"
@@ -376,43 +374,52 @@ deploy-base cluster:
         -backend-config="region=${STATE_REGION}" \
         -backend-config="dynamodb_table=ciforge-terraform-locks"
 
-    # Suspend ERR trap — tofu plan returns exit code 2 for "changes detected"
-    trap - ERR
+    # Planning is read-only. Confirm both the plan and disruptive base maintenance
+    # before draining; even a no-change plan is followed by Kubernetes/base updates.
     set +e
     eval tofu plan -lock-timeout=15m $TFVARS -out=tfplan -detailed-exitcode
     PLAN_EXIT=$?
     set -e
-    trap 'deploy_log_finish cmd "$CLUSTER" "deploy-base" "$DEPLOY_LOG_START" failed' ERR
-
-    if [[ $PLAN_EXIT -eq 0 ]]; then
-        echo "No changes. Skipping apply."
+    if [[ $PLAN_EXIT -ne 0 && $PLAN_EXIT -ne 2 ]]; then
         rm -f tfplan
-    elif [[ $PLAN_EXIT -eq 2 ]]; then
-        echo ""
-        CONFIRM="${OSDC_CONFIRM:-ask}"
-        if [[ "$CONFIRM" == "yes" ]]; then
-            echo "Auto-confirmed (OSDC_CONFIRM=yes)"
-        elif [[ "$CONFIRM" == "no" ]]; then
-            rm -f tfplan
-            echo "Cancelled (OSDC_CONFIRM=no)."
-            exit 1
-        else
-            read -p "Apply this plan? [y/N] " -n 1 -r
-            echo
-            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                rm -f tfplan
-                echo "Cancelled."
-                exit 1
-            fi
-        fi
-        tofu apply -lock-timeout=15m tfplan
-        rm -f tfplan
-    else
-        rm -f tfplan
-        echo "Tofu plan failed."
-        deploy_log_finish cmd "$CLUSTER" "deploy-base" "$DEPLOY_LOG_START" failed
+        echo "Tofu plan failed before maintenance."
         exit 1
     fi
+    echo "Base maintenance can scale existing sandbox dispatchers to zero and update their dependencies."
+    echo "Submitters must stay paused; base-only deployment does not restore dispatcher admission."
+    CANCEL_STATE="Cancelled before base maintenance."
+    if [[ "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" == "1" ]]; then
+        CANCEL_STATE="Base update cancelled; previously confirmed full maintenance remains paused."
+    fi
+    CONFIRM="${OSDC_CONFIRM:-ask}"
+    if [[ "$CONFIRM" == "yes" ]]; then
+        echo "Plan and base maintenance auto-confirmed (OSDC_CONFIRM=yes)."
+    elif [[ "$CONFIRM" == "no" ]]; then
+        rm -f tfplan
+        echo "$CANCEL_STATE"
+        exit 1
+    else
+        read -p "Apply this plan and perform base maintenance? [y/N] " -n 1 -r || REPLY=""
+        echo
+        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+            rm -f tfplan
+            echo "$CANCEL_STATE"
+            exit 1
+        fi
+    fi
+
+    if [[ "${OSDC_SANDBOX_MAINTENANCE_HELD:-}" != "1" ]]; then
+        just _agent-sandbox-drain-check "$CLUSTER" full
+    fi
+    source "{{UPSTREAM}}/scripts/deploy-log.sh"
+    DEPLOY_LOG_START=$(deploy_log_start cmd "$CLUSTER" "deploy-base")
+    trap 'deploy_log_finish cmd "$CLUSTER" "deploy-base" "$DEPLOY_LOG_START" failed' ERR
+    if [[ $PLAN_EXIT -eq 2 ]]; then
+        tofu apply -lock-timeout=15m tfplan
+    else
+        echo "No Tofu changes. Skipping apply; continuing confirmed base maintenance."
+    fi
+    rm -f tfplan
 
     echo ""
     just _prepare-deploy-target "$CLUSTER"
@@ -2034,16 +2041,19 @@ _prepare-deploy-target cluster allow_missing='no':
 
 # Operator-owned drain barrier, independent of shared capacity admission.
 [private]
-_agent-sandbox-drain-check cluster kind='module':
+_agent-sandbox-drain-check cluster kind='module' mode='check':
     #!/usr/bin/env bash
     set -euo pipefail
     source "{{UPSTREAM}}/scripts/mise-activate.sh"
     MODULE_DIR="{{ROOT}}/modules/agent-sandbox"
     [[ -d "$MODULE_DIR" ]] || MODULE_DIR="{{UPSTREAM}}/modules/agent-sandbox"
-    [[ -f "$MODULE_DIR/scripts/python/drain_gate.py" ]] || exit 0
+    if [[ ! -f "$MODULE_DIR/scripts/python/drain_gate.py" ]]; then
+        echo "ERROR: selected module has no drain gate: $MODULE_DIR; refusing unchecked deployment." >&2
+        exit 1
+    fi
     CNAME=$(uv run "{{CFG}}" "{{cluster}}" cluster_name)
     REGION=$(uv run "{{CFG}}" "{{cluster}}" region)
-    FLAGS=(check --cluster-id "{{cluster}}" --cluster-name "$CNAME" --region "$REGION")
+    FLAGS=("{{mode}}" --cluster-id "{{cluster}}" --cluster-name "$CNAME" --region "$REGION")
     if [[ "{{kind}}" == "full" ]]; then FLAGS+=(--allow-missing-cluster); fi
     uv run --project "{{UPSTREAM}}" "$MODULE_DIR/scripts/python/drain_gate.py" "${FLAGS[@]}"
 
