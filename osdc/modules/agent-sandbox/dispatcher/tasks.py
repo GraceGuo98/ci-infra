@@ -19,6 +19,8 @@ import time
 import uuid
 from dataclasses import dataclass
 
+import capacity
+import diagnostics
 import effects
 import kube
 import outputs
@@ -104,9 +106,25 @@ def _run_to_completion(
     """
     limit_s = min(grant.deadline_s, kube.TASK_DEADLINE_S)
     deadline = time.monotonic() + limit_s
+    with _TASKS_LOCK:
+        reservation = _TASKS.get(task_id, {}).get("capacity")
+    attempted = False
     try:
+        if reservation:
+            reservation[0].transition(task_id, reservation[1], "creating")
+        attempted = True
         kube.create_claim(task_id, limit_s)
-    except (kube.ApiError, OSError) as exc:
+        if reservation:
+            reservation[0].transition(task_id, reservation[1], "observed")
+    except (kube.ApiError, OSError, capacity.Unavailable) as exc:
+        # Only a known-unstarted or definite admission refusal can cancel creation.
+        # Unknown POST outcomes remain 'creating', never freed on a timer.
+        definite = isinstance(exc, kube.ApiError) and exc.status in {400, 401, 403, 404, 405, 409, 413, 415, 422, 429}
+        if reservation and (not attempted or definite):
+            try:
+                reservation[0].transition(task_id, reservation[1], "unstarted")
+            except Exception:
+                diagnostics.emit("[sandbox-dispatcher] unstarted capacity cleanup uncertain")
         return {}, {"dispatch": str(exc)}, []
 
     try:
@@ -247,12 +265,20 @@ def abandon(task_id: str) -> None:
     """Give back the slot start_task() reserved, for a task that will not run (its upload
     was refused). Call it only before the task is started: a started task is "running"
     too, and would be dropped."""
+    reservation = None
     with _TASKS_LOCK:
         if _TASKS.get(task_id, {}).get("state") == "running":
+            reservation = _TASKS[task_id].get("capacity")
             if _TASKS[task_id].get("response_pending"):
                 _TASKS[task_id]["state"] = "abandoned"
             else:
                 del _TASKS[task_id]
+
+    if reservation:
+        try:
+            reservation[0].transition(task_id, reservation[1], "cancel")
+        except Exception:
+            diagnostics.emit("[sandbox-dispatcher] capacity cancellation uncertain; reservation retained")
 
 
 def release_response(task_id: str) -> None:
@@ -303,6 +329,17 @@ def start_task(owner: str, *, response_pending: bool = False) -> str | None:
                 }
                 return task_id
     raise TaskIdUnavailable("unable to allocate a task id")
+
+
+def reserve_capacity(task_id: str) -> bool:
+    """No network while holding the business lock. Drain can win during CAS I/O."""
+    reservation = capacity.acquire(task_id)
+    with _TASKS_LOCK:
+        if reservation is not False:
+            _TASKS[task_id]["capacity"] = reservation
+        if _DRAINING:
+            raise DrainingError("dispatcher is draining")
+    return reservation is not False
 
 
 def status(task_id: str, owner: str) -> dict | None:

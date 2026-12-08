@@ -148,12 +148,19 @@ def test_known_fatal_error_skips_long_rollout_watches(tmp_path, problem):
     kubectl = tmp_path / "kubectl"
     kubectl.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$WATCH_LOG"\n')
     kubectl.chmod(0o755)
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\nexit 0\n")
+    uv.chmod(0o755)
     text = DEPLOY_SH.read_text()
     block = text[text.index("# A signing-key problem") : text.index('echo "[agent-sandbox] Deployed.')]
     env = {
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "WATCH_LOG": str(marker),
+        "UPSTREAM_ROOT": str(tmp_path),
+        "MODULE_DIR": str(tmp_path),
+        "RELEASE_RENDER": str(tmp_path / "render"),
+        "FINAL_RENDER": str(tmp_path / "final"),
         "NAMESPACE": "ai-sandbox",
         "JWKS_FATAL": "",
         "GIT_PROXY_RESTART_FAILED": "",

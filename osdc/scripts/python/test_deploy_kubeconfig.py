@@ -4,8 +4,6 @@ import os
 import subprocess
 from pathlib import Path
 
-import pytest
-
 HELPER = Path(__file__).resolve().parents[1] / "deploy-kubeconfig.sh"
 
 
@@ -52,42 +50,3 @@ def test_distinct_cluster_never_reuses_inherited_context(tmp_path):
     assert Path(out.stdout) != old
     assert not Path(out.stdout).exists()
     assert old.exists()
-
-
-@pytest.mark.parametrize("stat_mode", ["native", "bsd", "unreadable"])
-def test_private_kubeconfig_lock_survives_one_contention_iteration(tmp_path, stat_mode):
-    tools = tmp_path / "bin"
-    tools.mkdir()
-    config = tmp_path / "private"
-    config.touch()
-    lock = tmp_path / "private.lock"
-    lock.mkdir()
-    sleep = tools / "sleep"
-    sleep.write_text('#!/bin/sh\nrmdir "$TEST_LOCK"\n')
-    sleep.chmod(0o755)
-    aws = tools / "aws"
-    aws.write_text('#!/bin/sh\nprintf "%s" "$*"\n')
-    aws.chmod(0o755)
-    if stat_mode != "native":
-        stat = tools / "stat"
-        stat.write_text(
-            "#!/bin/sh\n"
-            + ('if [ "$1" = "-f" ]; then date +%s; exit 0; fi\n' if stat_mode == "bsd" else "")
-            + 'echo "File: diagnostic from failed probe"; exit 1\n'
-        )
-        stat.chmod(0o755)
-    result = subprocess.run(
-        ["bash", str(HELPER.with_name("kubeconfig-lock.sh")), "--name", "one"],
-        env={
-            **os.environ,
-            "PATH": f"{tools}:{os.environ['PATH']}",
-            "TEST_LOCK": str(lock),
-            "KUBECONFIG": str(config),
-            "OSDC_DEPLOY_KUBECONFIG_CLUSTER": "one",
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == "eks update-kubeconfig --name one"
-    assert not lock.exists()

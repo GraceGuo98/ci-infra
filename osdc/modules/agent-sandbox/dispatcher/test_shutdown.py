@@ -691,16 +691,8 @@ def test_abandon_preserves_pending_refusal_response():
 
 @pytest.mark.parametrize("wait", [True, False])
 def test_audit_log_failure_abandons_pre_worker_slot(http_server, monkeypatch, wait):
-    import builtins
-
-    def log(message, **kwargs):
-        if "granted to" in message:
-            raise OSError("log sink failed")
-        builtins.print(message)
-
-    monkeypatch.setattr(http_api, "print", log, raising=False)
-    with pytest.raises(http.client.RemoteDisconnected):
-        request(http_server.server_port, "/run", json.dumps({"wait": wait}).encode())
+    monkeypatch.setattr(http_api.diagnostics, "audit", lambda *_, **__: False)
+    assert request(http_server.server_port, "/run", json.dumps({"wait": wait}).encode())[0] == 503
     assert http_server.response_released.wait(2)
     assert tasks.slots_in_use() == 0
 
@@ -715,7 +707,9 @@ def test_watchdog_start_failure_precedes_serving(monkeypatch):
         def start(self):
             fail()
 
-    monkeypatch.setattr(entrypoint, "threading", SimpleNamespace(Thread=Thread, Event=threading.Event))
+    monkeypatch.setattr(
+        entrypoint, "threading", SimpleNamespace(Thread=Thread, Event=threading.Event, Lock=threading.Lock)
+    )
     server = SimpleNamespace(server_close=lambda: closed.append(True))
     with pytest.raises(RuntimeError, match="sensitive"):
         entrypoint._serve(server, lambda: False, 3, 0)
@@ -983,3 +977,152 @@ def test_expired_result_is_pruned_on_status_without_another_admission(monkeypatc
     tasks.release(tid)
     assert tasks.status(tid, "owner") is None
     assert tid not in tasks._TASKS
+
+
+@pytest.mark.parametrize("stage", ["manifest", "bind"])
+def test_startup_sigterm_deadline_covers_a_never_released_startup_gate(tmp_path, stage):
+    if stage == "manifest":
+        bootstrap = BOOTSTRAP.replace(
+            "http_api.manifests = lambda: {}",
+            'def manifests():\n    gate("blocked-startup")\n    return {}\nhttp_api.manifests = manifests',
+        )
+    else:
+        bootstrap = BOOTSTRAP.replace("def server(*args):", 'def server(*args):\n    gate("blocked-startup")')
+    with (tmp_path / "log").open("w+") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", bootstrap, str(MODULE / "dispatcher"), str(tmp_path)],
+            env={**os.environ, "PORT": "0", "DRAIN_TIMEOUT_SECONDS": ".5", "DRAIN_SETTLE_SECONDS": ".1"},
+            stdout=log,
+            stderr=log,
+        )
+        try:
+            wait_until(lambda: (tmp_path / "blocked-startup.entered").exists(), proc)
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=3) == 1
+            assert "drain deadline exceeded" in (tmp_path / "log").read_text()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+
+
+def test_full_audit_pipe_refuses_before_worker_and_releases_all_slots(tmp_path):
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer, (tmp_path / "log").open("w+") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", BOOTSTRAP, str(MODULE / "dispatcher"), str(tmp_path)],
+            env={**os.environ, "PORT": "0", "DRAIN_TIMEOUT_SECONDS": "3", "DRAIN_SETTLE_SECONDS": ".1"},
+            stdout=writer,
+            stderr=log,
+        )
+        try:
+            wait_until(lambda: (tmp_path / "port").exists(), proc)
+            port = int((tmp_path / "port").read_text())
+            wait_until(lambda: request(port, "/readyz")[0] == 200, proc)
+            os.set_blocking(writer.fileno(), False)
+            try:
+                while True:
+                    os.write(writer.fileno(), b"x" * 4096)
+            except BlockingIOError:
+                pass
+            finally:
+                os.set_blocking(writer.fileno(), True)
+            assert request(port, "/run", b'{"wait":false}')[0] == 503
+            assert not (tmp_path / "rpc.entered").exists()
+            wait_until(lambda: json.loads(request(port, "/healthz")[1])["in_flight"] == 0, proc)
+            proc.send_signal(signal.SIGTERM)
+            assert proc.wait(timeout=3) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+            reader.close()
+
+
+@pytest.mark.parametrize(("decision", "expected"), [(False, 429), ("paused", 503), ("unavailable", 503)])
+def test_shared_capacity_is_decided_before_ack_or_worker(http_server, monkeypatch, decision, expected):
+    import capacity
+
+    def reserve(_):
+        if decision == "paused":
+            raise capacity.Paused("paused")
+        if decision == "unavailable":
+            raise capacity.Unavailable("unavailable")
+        return False
+
+    monkeypatch.setattr(capacity, "acquire", reserve)
+    monkeypatch.setattr(
+        tasks, "run_in_background", lambda *_: pytest.fail("must not execute before namespace capacity")
+    )
+    status, body, _ = request(http_server.server_port, "/run", b'{"wait": false}')
+    assert status == expected
+    if decision == "paused":
+        assert json.loads(body)["code"] == "dispatcher_draining"
+    assert http_server.response_released.wait(2)
+    assert tasks.slots_in_use() == 0
+
+
+def test_drain_can_win_while_shared_capacity_api_is_in_flight(monkeypatch):
+    import capacity
+    from test_capacity import API
+
+    api = API()
+    manager = capacity.Manager(api, api.budget, "replica")
+    entered, finish = threading.Event(), threading.Event()
+
+    def reserve(tid):
+        token = manager.acquire(tid)
+        entered.set()
+        assert finish.wait(2)
+        return manager, token
+
+    monkeypatch.setattr(capacity, "acquire", reserve)
+    tid = tasks.start_task("owner", response_pending=True)
+    errors = []
+
+    def admit():
+        try:
+            tasks.reserve_capacity(tid)
+        except tasks.DrainingError:
+            errors.append("draining")
+        finally:
+            tasks.abandon(tid)
+            tasks.release_response(tid)
+
+    thread = threading.Thread(target=admit)
+    thread.start()
+    assert entered.wait(2)
+    tasks.begin_draining()  # proves no business lock is held across API I/O
+    finish.set()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert errors == ["draining"]
+    assert not api.state["entries"]
+    assert tasks.slots_in_use() == 0
+
+
+@pytest.mark.parametrize("failure", ["before-post", "definite", "unknown"])
+def test_creation_reservation_fences_known_and_unknown_failures(monkeypatch, failure):
+    import capacity
+    import kube
+    from test_capacity import API
+
+    api = API()
+    manager = capacity.Manager(api, api.budget, "replica")
+    tid = tasks.start_task("owner")
+    token = manager.acquire(tid)
+    tasks._TASKS[tid]["capacity"] = manager, token
+    if failure == "before-post":
+        api.state["entries"][tid]["token"] = "changed-owner"  # noqa: S105 -- non-secret reservation ownership nonce
+
+    def create(*_):
+        if failure == "before-post":
+            pytest.fail("ownership must be verified before POST")
+        raise kube.ApiError("refused", status=429 if failure == "definite" else None)
+
+    monkeypatch.setattr(kube, "create_claim", create)
+    result, errors, files = tasks._run_to_completion(tid, test_dispatcher.a_grant())
+    assert not result
+    assert errors
+    assert not files
+    assert bool(api.state["entries"]) == (failure != "definite")

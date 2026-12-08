@@ -24,6 +24,7 @@ resources:
   - git-proxy.yaml
   - proxy-pdb.yaml
   - dispatcher.yaml
+  - capacity-budget.yaml
   - networkpolicy.yaml
   # Needs the agent-sandbox CRDs, which deploy.sh applies first (../controller).
   - sandbox-template.yaml

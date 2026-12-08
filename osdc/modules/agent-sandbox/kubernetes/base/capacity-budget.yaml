@@ -1,0 +1,11 @@
+# release_render.py replaces this sentinel from the same final resource graph.
+# A direct apply of the unrendered source fails closed instead of guessing capacity.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dispatcher-budget
+  namespace: ai-sandbox
+  labels:
+    osdc.io/module: agent-sandbox
+data:
+  budget.json: '{"render_required": true}'

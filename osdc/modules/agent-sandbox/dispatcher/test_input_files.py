@@ -89,7 +89,7 @@ def pod_files(fake_k8s, monkeypatch):  # noqa: F811
     return written
 
 
-def test_files_are_written_into_the_pod_before_the_task_starts(server, pod_files, capsys):  # noqa: F811
+def test_files_are_written_into_the_pod_before_the_task_starts(server, pod_files, capfd):  # noqa: F811
     result = post(server, multipart_body({"task": "t"}, [("pr-diff.txt", b"\x00diff\xff"), ("b.json", b"{}")]))
     assert result["result"]["report"] == "ok"
     assert pod_files == [
@@ -98,7 +98,7 @@ def test_files_are_written_into_the_pod_before_the_task_starts(server, pod_files
         ("execute", "fd00::42"),
     ]
     digest = hashlib.sha256(b"\x00diff\xff").hexdigest()
-    assert f"input pr-diff.txt 6 bytes sha256:{digest}" in capsys.readouterr().out
+    assert f"input pr-diff.txt 6 bytes sha256:{digest}" in capfd.readouterr().out
 
 
 def test_a_multipart_request_with_no_files_runs_like_a_json_one(server, pod_files):  # noqa: F811

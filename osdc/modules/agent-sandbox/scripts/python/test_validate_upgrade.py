@@ -52,3 +52,10 @@ def test_cli_guard(monkeypatch, capsys, document, status):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(document)))
     assert validate_upgrade.main() == status
     assert bool(capsys.readouterr().err) == bool(status)
+
+
+@pytest.mark.parametrize("phase", ["Succeeded", "Failed"])
+def test_terminal_legacy_pods_do_not_block_upgrade(pod, phase):
+    pod["spec"]["containers"] = []
+    pod["status"] = {"phase": phase}
+    assert validate_upgrade.legacy_pods({"items": [pod]}) == []

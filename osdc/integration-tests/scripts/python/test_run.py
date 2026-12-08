@@ -2219,3 +2219,39 @@ class TestVerifyEcrImageExists:
         """Credentials or throttling problems are not evidence the tag is absent."""
         mock_run.return_value = MagicMock(returncode=255, stdout="", stderr="ExpiredTokenException")
         verify_ecr_image_exists("any-tag")  # must not raise
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "GraceGuo98/ci-infra/osdc/modules/agent-sandbox/action@branch",
+        "x/y@main",
+        "x/y/osdc/modules/agent-sandbox/action@" + "a" * 39,
+    ],
+)
+def test_candidate_action_requires_explicit_immutable_reference(value):
+    from pathlib import Path
+
+    from phases import generate_workflow
+
+    root = Path(__file__).resolve().parents[3]
+    with pytest.raises(ValueError, match="immutable"):
+        generate_workflow(root, "p", "test", "test", ["agent-sandbox"], sandbox_action_ref=value)
+
+
+def test_candidate_workflow_uses_the_pinned_action_for_every_sandbox_call():
+    from pathlib import Path
+
+    from phases import generate_workflow
+
+    ref = "GraceGuo98/ci-infra/osdc/modules/agent-sandbox/action@" + "a" * 40
+    output = generate_workflow(
+        Path(__file__).resolve().parents[3],
+        "p",
+        "test",
+        "test",
+        ["arc-runners", "agent-sandbox"],
+        sandbox_action_ref=ref,
+    )
+    assert output.count("uses: " + ref) == 3
+    assert "agent-sandbox/action@main" not in output

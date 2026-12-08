@@ -115,6 +115,7 @@ spec:
   startingDeadlineSeconds: 3600
   jobTemplate:
     spec:
+      podReplacementPolicy: Failed
       backoffLimit: 2
       activeDeadlineSeconds: 300
       # No ttlSecondsAfterFinished here, deliberately. It would ride along into the

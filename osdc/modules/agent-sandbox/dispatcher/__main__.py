@@ -11,8 +11,8 @@ Why a pod per request rather than a pool of shared workers: parallelism comes fr
 Karpenter (a pending task pod adds an ai-sandbox node) instead of from replica count
 plus a connection-aware load balancer, and each task gets a fresh pod, which is the
 isolation reset a shared worker cannot give. The bound on all of it is
-tasks.MAX_CONCURRENT_TASKS plus the namespace ResourceQuota — /run is unauthenticated,
-so without a cap a caller loop would provision nodes until an AWS quota noticed.
+local task/response ownership plus the shared namespace reservation budget. /run
+authenticates capability grants before reserving quota; unavailable accounting fails closed.
 
 The process is split by boundary, one file each, imports running strictly downward:
 
@@ -33,6 +33,7 @@ import signal
 import threading
 import time
 
+import capacity
 import diagnostics
 import http_api
 import kube
@@ -79,17 +80,24 @@ class _Watchdog:
     def __init__(self):
         self.deadline = None
         self.remaining = None
+        self._arm_lock = threading.Lock()
+        self.requested = None
+        self.timeout = None
         self._armed = threading.Event()
         self._finished = threading.Event()
         self._thread = threading.Thread(target=self._watch, daemon=True)
         self._thread.start()
 
     def arm(self, deadline: float) -> None:
-        self.deadline = deadline
-        self._armed.set()
+        with self._arm_lock:
+            if self.deadline is None:
+                self.deadline = deadline
+                self._armed.set()
 
     def _watch(self) -> None:
-        self._armed.wait()
+        while not self._armed.wait(POLL_S):
+            if self.requested is not None and self.requested():
+                self.arm(time.monotonic() + self.timeout)
         if self.deadline is not None and not self._finished.wait(max(0, self.deadline - time.monotonic())):
             _force_exit(self.remaining)
 
@@ -98,7 +106,7 @@ class _Watchdog:
         self._armed.set()  # startup failed before arm(): wake the standby thread too
 
 
-def _serve(server, requested, timeout: float, settle: float) -> None:
+def _serve(server, requested, timeout: float, settle: float, watchdog=None) -> None:
     """Serve until notified, then drain running AND held slots under one deadline.
 
     shutdown() must run outside serve_forever's thread. Request and task threads are
@@ -107,7 +115,7 @@ def _serve(server, requested, timeout: float, settle: float) -> None:
     locks. Repeated notifications never create another deadline.
     """
     try:
-        watchdog = _Watchdog()
+        watchdog = watchdog or _Watchdog()
     except Exception:
         server.server_close()
         raise  # fail before serving or admitting any task
@@ -138,9 +146,9 @@ def _coordinate(server, requested, timeout: float, settle: float, watchdog: _Wat
                 raise RuntimeError("HTTP serving thread stopped unexpectedly")
             time.sleep(POLL_S)
 
-    started = time.monotonic()
-    deadline = started + timeout
-    watchdog.arm(deadline)
+    watchdog.arm(time.monotonic() + timeout)
+    deadline = watchdog.deadline
+    started = deadline - timeout
     tasks.begin_draining()
     _diagnostic(f"[sandbox-dispatcher] draining; deadline in {timeout:g}s")
     while True:
@@ -172,15 +180,22 @@ def main() -> None:
         nonlocal stopping
         stopping = True
 
+    watchdog = _Watchdog()
+    watchdog.requested = lambda: stopping
+    watchdog.timeout = timeout
     previous = signal.signal(signal.SIGTERM, request_stop)
     try:
+        budget = capacity.budget_from_file()
+        if budget is not None and not capacity.OWNER_UID:
+            raise ValueError("shared capacity requires a dispatcher Pod UID")
         loaded = http_api.manifests()
         server = http_api.HTTPServerV6(("::", PORT), http_api.Handler)
         _diagnostic(
             f"[sandbox-dispatcher] listening on [::]:{server.server_port}, namespace={kube.NAMESPACE}, manifests={sorted(loaded)}"
         )
-        _serve(server, lambda: stopping, timeout, settle)
+        _serve(server, lambda: stopping, timeout, settle, watchdog)
     finally:
+        watchdog.close()
         signal.signal(signal.SIGTERM, previous)
 
 

@@ -11,6 +11,8 @@ import sys
 def legacy_pods(document: dict) -> list[str]:
     legacy = []
     for pod in document["items"]:
+        if pod.get("status", {}).get("phase") in {"Succeeded", "Failed"}:
+            continue
         spec = pod["spec"]
         container = next((c for c in spec["containers"] if c["name"] == "dispatcher"), {})
         env = {entry["name"]: entry.get("value") for entry in container.get("env", [])}

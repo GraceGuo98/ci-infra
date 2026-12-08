@@ -25,8 +25,8 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "python"))
 # Add arc-runners module scripts for the shared org-key derivation (multi-org targeting).
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "modules" / "arc-runners" / "scripts" / "python"))
-from fleet_naming import derive_release_runner_group  # noqa: E402
-from generate_runners import org_key_of  # noqa: E402
+from fleet_naming import derive_release_runner_group
+from generate_runners import org_key_of
 from resolve_pytorch_image import resolve_ci_docker_hash
 
 log = logging.getLogger("osdc-integration-test")
@@ -263,7 +263,7 @@ def gh_api(endpoint: str, method: str = "GET", **kwargs) -> dict | list | None:
 
 def format_duration(seconds: float) -> str:
     """Format seconds into human-readable duration."""
-    total = int(round(seconds))
+    total = round(seconds)
     if total < 60:
         return f"{total}s"
     return f"{total // 60}m{total % 60:02d}s"
@@ -287,6 +287,10 @@ def parse_args() -> argparse.Namespace:
         "--skip-compactor", action="store_true", help="Skip node-compactor e2e tests (overrides --run-compactor)"
     )
     parser.add_argument("--dry-run", action="store_true", help="Generate workflows but don't push/PR")
+    parser.add_argument(
+        "--sandbox-action-ref",
+        help="Explicitly trusted owner/repo/osdc/modules/agent-sandbox/action@<40-character-SHA> for candidate validation",
+    )
     parser.add_argument(
         "--keep-pr", action="store_true", help="Don't close PR after test (useful for debugging failures)"
     )
@@ -409,6 +413,7 @@ def main():
             ecr_pull_sha=ecr_pull_sha,
             region=region,
             network_policy=resolve(cfg, "vpc_cni.enable_network_policy", False) is True,
+            **({"sandbox_action_ref": args.sandbox_action_ref} if getattr(args, "sandbox_action_ref", None) else {}),
         )
         pr_created_at = datetime.now(tz=UTC)
         pr_number = prepare_pr(

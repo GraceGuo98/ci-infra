@@ -57,7 +57,7 @@ inputs:
     required: false
     default: "http://sandbox-agent.ai-sandbox.svc.cluster.local:8080"
   max-wait:
-    description: Budget to start retry attempts for capacity (429) or explicit drain (503) refusals; excludes connection/read duration and task execution
+    description: "Budget for starting refusal retries (429 or explicit drain 503). Connection/read time consumes this budget; the deadline does not interrupt an already started request or task."
     required: false
     default: "900"
   apply-effects:

@@ -48,8 +48,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import authorize
+import capacity
 import diagnostics
 import harness
+import kube
 import manifest
 import multipart
 import oidc
@@ -152,7 +154,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/readyz":
             draining = tasks.is_draining()
-            self._send(503 if draining else 200, {"status": "draining" if draining else "ready"})
+            ready = not draining and capacity.compatible()
+            self._send(
+                200 if ready else 503,
+                {"status": "draining" if draining else ("ready" if ready else "capacity-config-unavailable")},
+            )
             return
         if self.path == "/healthz":
             # in_flight/capacity are here because a 429 is otherwise indistinguishable
@@ -472,7 +478,14 @@ class Handler(BaseHTTPRequestHandler):
         """
         self._task_started = False
         try:
+            if not tasks.reserve_capacity(task_id):
+                self._refuse(429, "namespace task capacity is reserved", discard=False)
+                return
             self._execute_admitted(task_id, spec, grant)
+        except (tasks.DrainingError, capacity.Paused):
+            self._refuse_draining()
+        except (capacity.Unavailable, kube.ApiError, OSError):
+            self._refuse(503, "namespace capacity unavailable", discard=False)
         finally:
             if not self._task_started:
                 tasks.abandon(task_id)
@@ -503,11 +516,16 @@ class Handler(BaseHTTPRequestHandler):
         # are recorded by digest, which is what a caller can check its own copies against.
         files = "".join(f"; input {f.name} {len(f.data)} bytes sha256:{f.sha256}" for f in inputs)
         args = f"; harness_args {json.dumps(list(grant.harness_args))}" if grant.harness_args else ""
-        print(
+        if not diagnostics.audit(
             f"[sandbox-dispatcher] task {task_id} granted to {grant.caller} under "
             f"{grant.manifest or 'no manifest'} ({grant.workflow_ref or 'no workflow'}){files}{args}",
-            flush=True,
-        )
+            cancelled=tasks.is_draining,
+        ):
+            if tasks.is_draining():
+                self._refuse_draining()
+                return
+            self._refuse(503, "required admission audit unavailable", discard=False)
+            return
 
         if spec.get("wait", True):
             self._task_started = True

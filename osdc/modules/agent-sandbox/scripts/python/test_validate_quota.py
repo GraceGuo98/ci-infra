@@ -624,3 +624,41 @@ def test_cronjob_cannot_hide_an_additional_dispatcher_identity(documents):
     cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["serviceAccountName"] = "sandbox-dispatcher"
     with pytest.raises(ValueError, match="additional dispatcher workload"):
         analyze(documents)
+
+
+@pytest.mark.parametrize("kind", ["ClusterRole", "ClusterRoleBinding", "RoleBinding"])
+def test_cluster_claim_producers_cannot_escape_declared_graph(documents, kind):
+    obj = {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind, "metadata": {"name": "extra"}}
+    if kind == "ClusterRole":
+        obj["rules"] = [
+            {"verbs": ["create"], "resources": ["sandboxclaims"], "apiGroups": ["extensions.agents.x-k8s.io"]}
+        ]
+    else:
+        obj["roleRef"] = {"kind": "ClusterRole", "name": "missing"}
+    documents.append(obj)
+    with pytest.raises(ValueError, match="ClusterRole"):
+        analyze(documents)
+
+
+def test_read_only_cluster_role_can_be_classified(documents):
+    documents.extend(
+        [
+            {
+                "kind": "ClusterRole",
+                "metadata": {"name": "inventory"},
+                "rules": [{"verbs": ["get"], "resources": ["pods"], "apiGroups": [""]}],
+            },
+            {
+                "kind": "ClusterRoleBinding",
+                "metadata": {"name": "inventory"},
+                "roleRef": {"kind": "ClusterRole", "name": "inventory"},
+            },
+        ]
+    )
+    assert analyze(documents).slots == 12
+
+
+def test_jwks_replacement_must_wait_for_failed_pod_termination(documents):
+    del resource(documents, "CronJob", "jwks-refresher")["spec"]["jobTemplate"]["spec"]["podReplacementPolicy"]
+    with pytest.raises(ValueError, match="podReplacementPolicy"):
+        analyze(documents)

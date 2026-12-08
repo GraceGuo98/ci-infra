@@ -108,6 +108,7 @@ else:
         clusters=None,
         config_name="clusters.yaml",
         working_directory=None,
+        input_text=None,
         **env,
     ):
         manifest.write_text(yaml.safe_dump_all(docs))
@@ -136,6 +137,8 @@ else:
                 "OSDC_TAINT_NODES": "no",
                 **env,
             },
+            input=input_text,
+            stdin=subprocess.DEVNULL if input_text is None else None,
             capture_output=True,
             text=True,
             timeout=20,
@@ -365,11 +368,11 @@ def test_full_deploy_really_iterates_saved_list_without_rediscovery(deployment):
     deploy = h["module"] / "deploy.sh"
     deploy.write_text(f'#!/bin/sh\nprintf "%s" "$1" > "{marker}"\n')
     deploy.chmod(0o755)
-    done = h["run"]("deploy", ALLOW_DEPLOY_STUBS="1", DISCOVERY_FAIL_AGAIN="1")
+    done = h["run"]("deploy", ALLOW_DEPLOY_STUBS="1")
     assert done.returncode == 0, done.stdout + done.stderr
     assert "DEPLOYMENT COMPLETE" in done.stdout
     assert marker.read_text() == "test-cluster"
-    assert h["queries"].read_text().splitlines() == ["modules"]
+    assert h["queries"].read_text().splitlines() == ["modules", "modules"]
     assert "deploy-module test-cluster agent-sandbox" in h["calls"].read_text()
 
 
@@ -416,3 +419,38 @@ def test_explicit_all_node_recycle_refuses_installed_sandbox(deployment):
     done = deployment["run"]("recycle-nodes", ALLOW_DEPLOY_STUBS="1", LIVE_SANDBOX_DEPLOYMENT="1")
     assert done.returncode != 0
     assert "Refusing all-node recycling" in done.stderr
+
+
+def test_a_module_reading_stdin_cannot_consume_the_next_module_name(deployment):
+    h = deployment
+    h["module"].mkdir(parents=True)
+    first = h["module"] / "deploy.sh"
+    first.write_text("#!/bin/sh\nread answer || :\nexit 0\n")
+    first.chmod(0o755)
+    second = h["consumer"] / "modules/second"
+    second.mkdir(parents=True)
+    marker = h["consumer"] / "second-ran"
+    (second / "deploy.sh").write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+    (second / "deploy.sh").chmod(0o755)
+    done = h["run"]("deploy", modules=["agent-sandbox", "second"], ALLOW_DEPLOY_STUBS="1", input_text="yes\n")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert marker.exists()
+
+
+def test_full_deploy_module_query_failure_is_not_a_successful_skip(deployment):
+    h = deployment
+    h["module"].mkdir(parents=True)
+    script = h["module"] / "deploy.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    done = h["run"]("deploy", ALLOW_DEPLOY_STUBS="1", DISCOVERY_FAIL_AGAIN="1")
+    assert done.returncode != 0
+    assert "DEPLOYMENT COMPLETE" not in done.stdout
+    assert "Skipping" not in done.stdout
+
+
+def test_direct_base_deploy_has_online_barrier_before_base_mutations():
+    text = (ROOT / "justfile").read_text()
+    block = text[text.index("deploy-base cluster:") : text.index("deploy-module cluster")]
+    assert block.index('just _agent-sandbox-release-check "$CLUSTER" full') < block.index("DEPLOY_LOG_START=")
+    assert block.index('just _agent-sandbox-release-check "$CLUSTER" full') < block.index("tofu init")

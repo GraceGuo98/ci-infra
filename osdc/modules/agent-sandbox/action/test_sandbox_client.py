@@ -782,18 +782,27 @@ def test_backslash_line_continuations_join_like_a_shell():
 def test_no_wait_when_another_backoff_cannot_fit(monkeypatch, http_status):
     monkeypatch.setattr(sandbox_client.random, "random", lambda: 0.5)
     payload = {"code": "dispatcher_draining"}
-    slept, posts = [], []
+    slept, posts, mints = [], [], []
+
+    class Token(_TokenOpener):
+        def open(self, request, timeout):
+            mints.append(request.full_url)
+            return super().open(request, timeout)
 
     class Opener:
         def open(self, request, timeout):
             posts.append(request.full_url)
             raise sandbox_client.urllib.error.HTTPError(
-                request.full_url, http_status, "refused", {}, io.BytesIO(json.dumps(payload).encode())
+                request.full_url,
+                http_status,
+                "refused",
+                {"Content-Length": str(len(json.dumps(payload).encode()))},
+                io.BytesIO(json.dumps(payload).encode()),
             )
 
     status, answer, files = sandbox_client.call_run(
         Opener(),
-        _TokenOpener(),
+        Token(),
         _TOKEN_ENV,
         "http://d",
         {},
@@ -806,6 +815,7 @@ def test_no_wait_when_another_backoff_cannot_fit(monkeypatch, http_status):
     assert files == []
     assert len(posts) == 1
     assert slept == []
+    assert len(mints) == 1
 
 
 @pytest.mark.parametrize(

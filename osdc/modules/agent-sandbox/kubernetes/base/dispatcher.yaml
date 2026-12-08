@@ -92,6 +92,12 @@ spec:
               value: "git-proxy.ai-sandbox.svc.cluster.local:8080"
             - name: SANDBOXD_TOKEN_FILE
               value: /var/run/secrets/sandboxd/token
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: CAPACITY_BUDGET_FILE
+              value: /var/run/capacity/budget.json
             - name: MAX_CONCURRENT_TASKS
               value: "6"
             # 2100s task deadline plus upload, file RPC, cleanup and response headroom.
@@ -109,6 +115,9 @@ spec:
             - name: OIDC_AUDIENCE
               value: "agent-service"
           volumeMounts:
+            - name: capacity-budget
+              mountPath: /var/run/capacity
+              readOnly: true
             # A normal volume, NOT subPath: a subPath mount never receives ConfigMap
             # updates, so the keys would freeze at pod start and every token would be
             # refused at the first rotation.
@@ -159,6 +168,9 @@ spec:
               memory: "512Mi"
               ephemeral-storage: "1Gi"
       volumes:
+        - name: capacity-budget
+          configMap:
+            name: dispatcher-budget
         - name: oidc-jwks
           configMap:
             name: oidc-jwks

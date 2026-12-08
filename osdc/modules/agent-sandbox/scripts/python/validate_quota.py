@@ -10,34 +10,25 @@ Kubernetes admission simulator: unsupported accounting features fail explicitly.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
-from dataclasses import astuple, dataclass
-from decimal import Decimal, localcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 import yaml
 
+# The dispatcher image uses the same exact arithmetic, without importing the CLI.
+_budget_dir = Path(__file__).resolve().parents[2] / "dispatcher"
+if not (_budget_dir / "sandbox_budget.py").is_file():
+    _budget_dir = Path(os.environ["OSDC_UPSTREAM"]) / "modules/agent-sandbox/dispatcher"
+sys.path.insert(0, str(_budget_dir))
+from sandbox_budget import DIMENSION_FIELDS, DIMENSIONS, Resources, _count, parse_bytes, parse_cpu, pod_resources  # noqa: E402
+
 # Existing daemonset_overhead helpers truncate fractions; lightkube's quantity parser
 # rounds to 0.001. Neither meets this preflight's exact-integer contract. Keep this
 # small parser local rather than changing those tools' established semantics.
-QUANTITY = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?")
-BYTE_UNITS = {
-    "": 1,
-    **{f"{u}i": 1024**i for i, u in enumerate("KMGTPE", 1)},
-    **{u: 1000**i for i, u in enumerate("kMGTPE", 1)},
-}
-DIMENSION_FIELDS = {
-    "pods": "pods",
-    "requests.cpu": "cpu_requests",
-    "limits.cpu": "cpu_limits",
-    "requests.memory": "memory_requests",
-    "limits.memory": "memory_limits",
-    "requests.ephemeral-storage": "storage_requests",
-    "limits.ephemeral-storage": "storage_limits",
-}
-DIMENSIONS = tuple(DIMENSION_FIELDS)
 # One registry governs both CLI choices and default gates. The termination scenarios
 # cover one complete old generation; repeated rollovers/GC backlog remain unbounded.
 SCENARIOS = {
@@ -48,98 +39,11 @@ SCENARIOS = {
     "dispatcher-termination": False,
     "all-rollouts": False,
     "rollout-task-capacity": False,
+    "release-overlap": False,
     "unreclaimed-sandbox": False,
 }
 OPTIONAL_SCENARIOS = tuple(name for name, required in SCENARIOS.items() if not required)
-GENERATION_SCENARIOS = frozenset({"dispatcher-termination", "all-rollouts", "rollout-task-capacity"})
-
-
-def _quantity(value: str | int, units: dict[str, int]) -> int:
-    if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise ValueError(f"quantity must be a string or integer (quote decimals): {value!r}")
-    text = str(value)
-    match = QUANTITY.fullmatch(text)
-    if len(text) > 100 or not match or (match[2] or "") not in units:
-        raise ValueError(f"unsupported non-negative quantity: {value!r}")
-    with localcontext() as context:
-        context.prec = max(28, len(text) + 24)
-        result = Decimal(match[1]) * units[match[2] or ""]
-    if result != result.to_integral_value() or result > 2**63 - 1:
-        raise ValueError(f"quantity must convert exactly to an integer within int64: {value!r}")
-    return int(result)
-
-
-def parse_cpu(value: str | int) -> int:
-    """CPU cores or millicpu -> integer millicpu; reject sub-millicpu precision."""
-    return _quantity(value, {"": 1000, "m": 1})
-
-
-def parse_bytes(value: str | int) -> int:
-    """Memory/storage -> integer bytes, with decimal SI or binary SI suffixes."""
-    return _quantity(value, BYTE_UNITS)
-
-
-def _count(value, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{label} must be a non-negative integer")
-    return value
-
-
-@dataclass(frozen=True)
-class Resources:
-    pods: int = 0
-    cpu_requests: int = 0
-    cpu_limits: int = 0
-    memory_requests: int = 0
-    memory_limits: int = 0
-    storage_requests: int = 0
-    storage_limits: int = 0
-
-    def __add__(self, other: Resources) -> Resources:
-        return Resources(*(a + b for a, b in zip(astuple(self), astuple(other), strict=True)))
-
-    def __mul__(self, count: int) -> Resources:
-        return Resources(*(value * count for value in astuple(self)))
-
-    def budget(self) -> dict[str, int]:
-        return {dimension: getattr(self, field) for dimension, field in DIMENSION_FIELDS.items()}
-
-    def maximum(self, other: Resources) -> Resources:
-        """Componentwise bound for a shared pool that can still hand out either template."""
-        return Resources(
-            **{field: max(getattr(self, field), getattr(other, field)) for field in DIMENSION_FIELDS.values()}
-        )
-
-
-def pod_resources(spec: dict) -> Resources:
-    """Sum ordinary containers. Reject features requiring additional admission rules.
-
-    Missing CPU/memory requests inherit their limits, as in Kubernetes. Missing both
-    storage entries contributes zero *declared* storage to quota (e.g. sigv4-proxy),
-    not zero actual disk use. A supplied storage request must also have a limit.
-    """
-    for field in ("initContainers", "overhead", "resources", "ephemeralContainers"):
-        if spec.get(field):
-            raise ValueError(f"unsupported Pod accounting field: {field}")
-    containers = spec.get("containers")
-    if not isinstance(containers, list) or not containers:
-        raise ValueError("Pod must have containers")
-    total = Resources(pods=1)
-    for container in containers:
-        resources = container.get("resources", {})
-        requests, limits = resources.get("requests", {}), resources.get("limits", {})
-        values = {}
-        for name, parser in (("cpu", parse_cpu), ("memory", parse_bytes), ("ephemeral-storage", parse_bytes)):
-            if name not in limits and (name != "ephemeral-storage" or name in requests):
-                raise ValueError(f"container {container.get('name')}: explicit {name} limit required")
-            limit = parser(limits.get(name, 0))
-            request = parser(requests.get(name, limits.get(name, 0)))
-            if request > limit:
-                raise ValueError(f"container {container.get('name')}: {name} request exceeds limit")
-            values[DIMENSION_FIELDS[f"requests.{name}"]] = request
-            values[DIMENSION_FIELDS[f"limits.{name}"]] = limit
-        total += Resources(**values)
-    return total
+GENERATION_SCENARIOS = frozenset({"dispatcher-termination", "all-rollouts", "rollout-task-capacity", "release-overlap"})
 
 
 def surge_count(spec: dict) -> int:
@@ -187,6 +91,25 @@ def analyze(
     Unrelated namespaces (including agent-sandbox-system) never enter this budget.
     """
     _count(extra_sandboxes, "extra sandboxes")
+    for doc in documents:
+        if not isinstance(doc, dict) or not isinstance(doc.get("metadata"), dict):
+            raise ValueError("expected rendered Kubernetes objects with metadata")
+        if doc.get("kind") == "ClusterRole" and any(
+            {"create", "*"}.intersection(rule.get("verbs", []))
+            and {"sandboxclaims", "*"}.intersection(rule.get("resources", []))
+            and {"extensions.agents.x-k8s.io", "*"}.intersection(rule.get("apiGroups", []))
+            for rule in doc.get("rules", [])
+        ):
+            raise ValueError(
+                "ClusterRole task producers are unsupported; explicit namespace capacity accounting required"
+            )
+        if (
+            doc.get("kind") in {"ClusterRoleBinding", "RoleBinding"}
+            and doc.get("roleRef", {}).get("kind") == "ClusterRole"
+        ):
+            roles = {d["metadata"]["name"] for d in documents if isinstance(d, dict) and d.get("kind") == "ClusterRole"}
+            if doc["roleRef"]["name"] not in roles:
+                raise ValueError("referenced ClusterRole must be included to classify its task-producing privileges")
     objects = {}
     runtime_classes = {}
     for doc in documents:
@@ -310,6 +233,8 @@ def analyze(
             job = spec["jobTemplate"]["spec"]
             if name != "jwks-refresher" or spec.get("concurrencyPolicy") != "Forbid" or job.get("parallelism", 1) != 1:
                 raise ValueError("only jwks-refresher with Forbid and parallelism=1 is modeled")
+            if job.get("podReplacementPolicy") != "Failed":
+                raise ValueError("jwks-refresher requires podReplacementPolicy=Failed to bound replacement Pods")
             cron = pod(job["template"]["spec"])
         elif kind not in passive:
             raise ValueError(f"unsupported namespace resource: {kind}/{name}; extend quota accounting")
@@ -378,6 +303,7 @@ def analyze(
             # One complete old generation may still own tasks while the new generation
             # accepts its full cap. maxSurge does not bound terminating Pods.
             "rollout-task-capacity": transition_base + old_dispatcher + old_tasks + old_warm + refresh,
+            "release-overlap": transition_base + all_terminating + old_tasks + old_warm + refresh * 2,
             "unreclaimed-sandbox": steady + task * extra_sandboxes,
         },
         generations,

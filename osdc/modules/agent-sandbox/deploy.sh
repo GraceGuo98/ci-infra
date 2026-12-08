@@ -43,6 +43,7 @@ cleanup() {
   [[ -n "$PF_PID" ]] && { kill "$PF_PID" && wait "$PF_PID"; } 2>/dev/null || true
   [[ -n "$NETRC_FILE" ]] && rm -f "$NETRC_FILE" 2>/dev/null || true
   [[ -n "$IMAGE_TAR" ]] && rm -f "$IMAGE_TAR" 2>/dev/null || true
+  rm -f "${RELEASE_RENDER:-}" "${FINAL_RENDER:-}"
 }
 trap cleanup EXIT
 
@@ -50,9 +51,9 @@ NAMESPACE=ai-sandbox
 # --- Quota preflight: render once, before image pushes or cluster mutations ---
 # Resource values are final after Kustomize; the substitutions below change only
 # image/config strings. Reuse this exact render for apply so validation cannot read
-# one tree and deploy another. Steady load plus routine refresh blocks by default; additional
-# headroom scenarios remain visible diagnostics pending a maintainer policy decision.
-BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/")
+# one tree and deploy another. The online release gate separately verifies actual old
+# workload overlap or holds admission closed through coordinated maintenance.
+BASE_MANIFESTS=$(kubectl kustomize "$MODULE_DIR/kubernetes/base/" | uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/release_render.py")
 printf '%s\n' "$BASE_MANIFESTS" | uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/validate_quota.py" -
 
 # --- Cluster configuration ---
@@ -65,13 +66,12 @@ if [[ -z "$BEDROCK_DEFAULT_MODEL_ID" ]]; then
   exit 1
 fi
 
-# A wider grace period/new hook cannot retrofit existing legacy Pods. Refuse the
-# first live transition rather than presenting it as an ordinary lossless rollout.
-LIVE_DISPATCHER=$(kubectl get deployment sandbox-dispatcher -n "$NAMESPACE" --ignore-not-found -o name)
-if [[ -n "$LIVE_DISPATCHER" ]]; then
-  kubectl get pods -n "$NAMESPACE" -l app=sandbox-dispatcher -o json \
-    | uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/validate_upgrade.py"
-fi
+RELEASE_RENDER=$(mktemp)
+FINAL_RENDER=$(mktemp)
+printf '%s\n' "$BASE_MANIFESTS" >"$RELEASE_RENDER"
+RELEASE_FLAGS=()
+[[ "${OSDC_SANDBOX_RELEASE_HELD:-}" != "1" ]] || RELEASE_FLAGS+=(--held)
+uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/release_gate.py" check "$RELEASE_RENDER" "${RELEASE_FLAGS[@]}"
 
 # --- Build + push the images (mirrors modules/zombie-cleanup) ---
 # Content-hash tag per image over its own inputs, so a code change deploys a new
@@ -217,8 +217,8 @@ fi
 # reads the token from the Secret and sends it on each call, so a claimed pod does see it:
 # task pods are kept apart by sandbox-task-ingress, not by the token alone. Minted here on
 # the first deploy — it is internal to this namespace, unlike the GitHub credential.
-# Rotate by deleting the Secret and redeploying (unclaimed warm pods keep the old digest
-# until they are replaced).
+# Restore the original Secret if lost. Rotation requires an empty, paused namespace
+# and coordinated credential/template maintenance; deleting it is not a rotation API.
 #
 # TODO: a token per task pod, as sandboxd's guide recommends, so that one pod's token
 # opens no other (raised in pytorch/ci-infra#1178). Not done here because a claim cannot
@@ -232,6 +232,15 @@ fi
 SANDBOXD_TOKEN=$(kubectl get secret sandboxd-token -n "$NAMESPACE" --ignore-not-found -o jsonpath='{.data.token}' \
   | base64 -d | tr -d '[:space:]')
 if [[ -z "$SANDBOXD_TOKEN" ]]; then
+  EXISTING_TEMPLATE=$(kubectl get deployment sandbox-dispatcher -n "$NAMESPACE" --ignore-not-found -o name)
+  TEMPLATE_CRD=$(kubectl get crd sandboxtemplates.extensions.agents.x-k8s.io --ignore-not-found -o name)
+  if [[ -n "$TEMPLATE_CRD" ]]; then
+    EXISTING_TEMPLATE+=$(kubectl get sandboxtemplate sandbox-task -n "$NAMESPACE" --ignore-not-found -o name)
+  fi
+  if [[ -n "$EXISTING_TEMPLATE" ]]; then
+    echo "[agent-sandbox] ERROR: existing installation lost sandboxd-token; restore the original Secret or complete coordinated credential/pool maintenance." >&2
+    exit 1
+  fi
   SANDBOXD_TOKEN=$(head -c 32 /dev/urandom | base64 | tr -d '\n')
   # A first deploy has no namespace yet. From stdin, so the token never appears in a
   # process listing.
@@ -278,7 +287,7 @@ printf '%s\n' "$BASE_MANIFESTS" \
     -e "s|__K8S_API_CIDR__|${K8S_API_CIDR}|g" \
     -e "s|__KUBE_DNS_IP__|${KUBE_DNS_RESOLVER}|g" \
     -e "s|__SANDBOXD_TOKEN_SHA256__|${SANDBOXD_TOKEN_SHA256}|g" \
-  | kubectl_apply_if_changed -f -
+  | tee "$FINAL_RENDER" | kubectl_apply_if_changed -f -
 
 # Roll git-proxy ONLY when its config actually changed — and right here, before any step
 # that can fail the deploy: a restart skipped by a later failure is never retried, since
@@ -477,6 +486,7 @@ fi
 # above them removes a credential. A crash-looping new pod leaves the old one serving,
 # and swallowing the failure tells the operator it succeeded. There is no task rollout to
 # wait for — task pods only exist while a request is in flight.
+uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/release_gate.py" initialize "$RELEASE_RENDER"
 echo "[agent-sandbox] Waiting for rollouts..."
 kubectl rollout status deployment/agent-sandbox-controller -n agent-sandbox-system --timeout=5m
 kubectl rollout status deployment/sigv4-proxy -n "$NAMESPACE" --timeout=5m
@@ -486,6 +496,10 @@ kubectl rollout status deployment/sigv4-proxy -n "$NAMESPACE" --timeout=5m
 kubectl rollout status deployment/git-proxy -n "$NAMESPACE" --timeout=5m
 # Wait for updated availability; this does NOT establish that old Pods finished drain.
 kubectl rollout status deployment/sandbox-dispatcher -n "$NAMESPACE" --timeout=85m
+uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/release_gate.py" stage "$RELEASE_RENDER" --final "$FINAL_RENDER"
+if [[ "${OSDC_SANDBOX_RELEASE_HELD:-}" != "1" ]]; then
+  uv run --project "$UPSTREAM_ROOT" "$MODULE_DIR/scripts/python/release_gate.py" complete
+fi
 
 echo "[agent-sandbox] Deployed. The sandbox is callable from arc-runners like buildkitd,"
 echo "by a job presenting its GitHub OIDC token under a capability manifest; each call runs"

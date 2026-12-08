@@ -79,7 +79,15 @@ ERROR_QUOTE_CHARS = 500
 
 
 class ApiError(RuntimeError):
-    """The API server answered non-2xx."""
+    """The API server answered non-2xx, or its success reply was unreadable."""
+
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class Conflict(ApiError):
+    """An optimistic resourceVersion update lost; safe to retry its read/decision."""
 
 
 def _k8s_api() -> str:
@@ -130,8 +138,11 @@ def api_request(method: str, path: str, body: dict | None = None, content_type: 
         with urllib.request.urlopen(req, context=_ssl_context(), timeout=30) as resp:  # noqa: S310
             payload = resp.read(MAX_RESULT_BYTES)
     except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            exc.close()
+            raise Conflict("Kubernetes resource version conflict", status=409) from None
         detail = exc.read(MAX_ERROR_BYTES).decode(errors="replace")[:ERROR_QUOTE_CHARS] if hasattr(exc, "read") else ""
-        raise ApiError(f"{method} {path} -> {exc.code}: {detail}") from None
+        raise ApiError(f"{method} {path} -> {exc.code}: {detail}", status=exc.code) from None
     try:
         return json.loads(payload or b"{}")
     except ValueError as exc:
@@ -279,7 +290,7 @@ def claim_state(task_id: str) -> tuple[str, str]:
 def delete_claim(task_id: str) -> None:
     """Delete the claim, and with it the Sandbox and its pod. Not fatal — shutdownTime is the backstop."""
     try:
-        api_request("DELETE", f"{CLAIMS_PATH}/sandbox-task-{task_id}", body={"propagationPolicy": "Background"})
+        api_request("DELETE", f"{CLAIMS_PATH}/sandbox-task-{task_id}", body={"propagationPolicy": "Foreground"})
     except Exception as exc:
         # A failed/truncated DELETE response must not replace a successful run and its
         # output files. Cleanup is best effort; do not leak exception text/credentials.

@@ -744,21 +744,107 @@ as a sufficient barrier. A future coordinated maintenance/recycling procedure mu
 pause every producer and preserve caller dependencies before deleting nodes;
 `do-not-disrupt` alone is not a deployment barrier.
 
-Draining tasks still consume namespace quota while a new Ready replica can admit more
-work. The static quota check's default gate includes steady load and one routine JWKS refresh; use
-`just validate-agent-sandbox-quota --previous-manifest /path/to/previous-final-render.yaml --require-scenario rollout-task-capacity`
-to check one declared previous generation against the new final render. Without a previous render,
-generation scenarios are explicitly same-spec diagnostics and cannot be selected as strict gates.
-The baseline must describe the actual previous deployment, including its cap, replicas, task sizes
-and warm pools; a guessed baseline is not migration evidence. The live shared pool can
-hand either template to either dispatcher generation during convergence: overlap uses the per-resource maximum across old/new templates for all
-active slots and both warm generations, plus the larger declared refresh footprint.
-`Recreate` removes old dispatcher Pod overlap but does not remove independent task Pod
-or Claim demand; GC completion is not established by Deployment strategy. Changing
-pool identities or template references is rejected when a previous render is supplied;
-that transition needs a separate migration model rather than this shared-pool bound. It still excludes
-repeated rollovers, older surviving generations and unbounded GC backlog. This change
-adds no global concurrency bound and does not enlarge ResourceQuota: a rollout can still encounter quota refusals.
+### Shared capacity and controlled releases
+
+Every replica reserves namespace capacity in the same `dispatcher-capacity` ConfigMap
+before acknowledging `/run`. ResourceVersion compare-and-swap serializes decisions;
+local admission and response ownership remain under `_TASKS_LOCK`. A full namespace
+returns 429, a planned namespace pause returns the explicit drain 503, and an
+unavailable/incompatible capacity inventory returns generic 503. Readiness verifies
+budget compatibility; a deliberate namespace pause can leave healthy replicas Ready
+so a paused rollout can converge. `/healthz` remains independent of admission.
+
+`release_render.py` derives the immutable `dispatcher-budget` from the final checked
+resource graph. Raw base YAML contains a fail-closed sentinel, not a usable budget.
+The production image requires this file and its downward-API Pod UID. RBAC permits
+read-only Pod/Claim/Sandbox/ResourceQuota inventory and get/update of only the named
+ledger; no Pod writes, logs, exec or arbitrary ConfigMap writes are added.
+
+This runtime model supports the declared single **zero-warm cold pool**. It charges
+all outstanding promises, untracked Claims/Sandboxes and orphan task Pods, actual infrastructure above its reserved
+floor, and positive quota-controller usage not yet explained by listed Pods. A Claim
+uses foreground deletion; its reservation is reusable only after the observed Claim,
+Sandbox and Pod disappear and quota accounting permits it. There is no timed lease
+expiry. An uncertain CREATE remains reserved until observed/reconciled, including
+after a process dies; a transport outage may therefore reduce availability until
+operator recovery. Never delete ledger entries simply because they are old. The
+namespace must remain dedicated to the checked producers; out-of-band writes,
+unsupported admission mutation and administrators changing quota/specs are not an
+atomic Kubernetes admission simulation. Node scheduling capacity is a separate limit.
+
+The release checker verifies the saved **actual applied previous API objects** against
+live objects and checks combined old tasks, all old/new infrastructure, warm demand
+and both JWKS refresher footprints (`release-overlap`). Stock same-spec full overlap
+requires 38 Pods against a 24-Pod limit (the stricter combined scenario includes all
+old infrastructure and both refreshers), so it is refused; no quota or resource request
+was enlarged to make it pass. Infrastructure/dependency or full-platform changes
+require explicit maintenance, even if a hypothetical steady-state check passes.
+Module entry also runs Tofu and resolves live substitutions, so raw-template equality
+is not treated as proof of unchanged dependencies. The closed-admission overlap
+path is reserved for the dedicated dispatcher-only restart rehearsal.
+
+Use one operator per cluster (the deploy workflow already serializes it):
+
+```bash
+# First upgrade: pause submitters, finish/collect all old requests and async results.
+# The gate rejects every active legacy Pod, including orphan/terminating Pods whose
+# Deployment was already removed. Remove those only after verifying caller completion.
+OSDC_SANDBOX_DEPLOY_MODE=maintenance just deploy <cluster>
+
+# Module builds run Tofu and resolve live values, so they also require a fully
+# empty maintenance barrier even when only dispatcher source appears to change.
+OSDC_SANDBOX_DEPLOY_MODE=maintenance just deploy-module <cluster> agent-sandbox
+```
+
+Maintenance closes the shared admission switch, scales only dispatcher to zero,
+waits for worker/response drain, Claim/Sandbox/Pod deletion and quota usage release,
+then permits base/proxy/template updates. Full deployment propagates the closed,
+empty barrier to the module, verifies the selected module list has not drifted, and
+reopens admission only after **all** modules finish and the final graph is validated.
+`deploy-base` also requires this barrier and leaves admission paused until the
+module deployment completes. `rollout status` alone is insufficient. Failure leaves admission paused; restore the
+failed dependency and retry the same maintenance operation. Existing installations
+missing `sandboxd-token` must restore their original Secret; automatic minting and
+uncoordinated credential rotation are refused. Never bypass the gate with direct
+`kubectl apply` or use namespace deletion as a drain procedure.
+
+### Staging acceptance with the candidate client
+
+Local subprocess tests establish signal/HTTP/timeout behavior, not real EKS, gVisor,
+proxy, endpoint or client-result preservation. Do not close #1020 or promise lossless
+full-load rolling until the following explicitly authorized staging run passes:
+
+1. Deploy this candidate through maintenance and retain its content-hash image tag,
+   applied baseline and quota. Use a trusted workflow and pin **this Fork commit**,
+   not upstream `@main`, for all client action steps. The integration generator accepts
+   `just integration-test <staging> --sandbox-action-ref GraceGuo98/ci-infra/osdc/modules/agent-sandbox/action@<40-character-SHA>`.
+   Generating/running that workflow can create a test PR and is a separate operation;
+   it is not performed by local tests or this source change.
+2. In that trusted workflow run a synchronous candidate Action task with `wait: true`,
+   a real multi-minute permitted workload, and expected output files under the
+   manifest's declared limits. Record request start time and the admitted task ID
+   from audit/Claim inventory. Keep the runner client and all proxies running.
+   Use the existing capability and model; do not add a test-only privileged harness.
+3. Once its task Pod is Running and the workload has remained in flight for at least
+   three minutes, collect Pod UIDs, EndpointSlices, Claims/Sandboxes and quota usage.
+   Trigger `just rehearse-agent-sandbox-drain <staging>` concurrently. This closes
+   namespace admission, checks live overlap and restarts **only** dispatcher; it waits
+   for old UIDs, task resources, response ownership and quota release before reopening.
+   If the workload completes before the restart, discard the attempt and rerun with
+   a longer legitimate workload. A Pod merely waiting for scheduling is not this test.
+4. Assert the **candidate client** finishes successfully with the same task ID, complete
+   response envelope, every expected output file and verified size/SHA256. Archive its
+   `result-file`, output files/hashes, client start/end and restart timestamps plus
+   the before/during/after inventory and dispatcher image IDs. Prove the request spans
+   the restart and compare expected content, not just the presence of an output path.
+5. Repeat at the supported capacity and with a saturated namespace: concurrent
+   unadmitted calls must receive 429, and planned paused/draining calls the explicit
+   503; no accepted task may fail from quota admission. Readiness/rollout completion
+   alone, an upstream-main client, or a missing artifact is a failed acceptance run.
+
+The rehearsal recipe is an operator tool, **not** evidence that these assertions
+have run. Async status remains replica-local and non-durable. Forced watchdog exit,
+node/caller failure and ambiguous network disconnects still cannot promise delivery.
 
 ## Limitations (prototype — read before trusting it)
 
@@ -828,8 +914,11 @@ same principle as the proxies, at a finer grain than a whole-host allowlist.
 ### Review hardening boundaries
 
 Diagnostics use a bounded queue and a raw daemon writer. Saturation can drop diagnostic
-messages; it cannot block result delivery or drain coordination. The synchronous
-pre-execution task audit still must succeed and flush before starting the task.
+messages; it cannot block result delivery or drain coordination. Diagnostics use stderr;
+the serialized pre-execution audit uses stdout, a bounded queue and a two-second
+acknowledgement deadline (cancelled earlier by drain). An unacknowledged audit refuses
+the task and releases admission, without starting a worker. A blocked sink cannot
+spawn unbounded writer threads or mix diagnostic fragments into audit records.
 A failed Claim CREATE performs one finite ownership GET and UID-conditional DELETE
 when the per-attempt annotation matches. A GET racing a still-pending POST, an API
 outage or forced process exit can still leave cleanup to `shutdownTime`.
@@ -838,8 +927,9 @@ The static Quantity parser deliberately accepts exact integer/millicpu CPU value
 exact integer bytes with decimal/binary SI suffixes; exponent notation and quantities
 requiring rounding are rejected, rather than approximated. The single-pool model
 rejects additional declared Claim-producing identities and dispatcher workloads. It
-cannot infer workload or RBAC outside the final render. None of this is runtime
-shared capacity reservation or a guarantee of pre-admission namespace-quota `429`.
+cannot infer workload or RBAC outside the final render. Declared ClusterRole Claim
+writers and unresolved ClusterRole references are rejected. The independent runtime
+reservation protocol described above handles live capacity for the supported topology.
 
 Deployment recipes own a private temporary kubeconfig inherited only by nested
 recipes for the same cluster; concurrent deploys do not share `current-context`.
