@@ -917,3 +917,10 @@ def test_complete_429_does_not_depend_on_json_recursion(monkeypatch):
     payload, complete = sandbox_client._error_payload(error)
     assert payload == {}
     assert complete
+
+
+def test_a_pinned_manifest_name_is_sent_as_given():
+    """`ciforge-pinned/<name>` names a manifest pinned in the caller's repository; the
+    action passes it through and the dispatcher resolves it (dispatcher/pinned.py)."""
+    body = sandbox_client.build_body({"INPUT_MANIFEST": " ciforge-pinned/pr-review-eval ", "INPUT_TASK": "review"})
+    assert body["manifest"] == "ciforge-pinned/pr-review-eval"

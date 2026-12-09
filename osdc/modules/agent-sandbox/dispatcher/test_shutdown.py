@@ -689,6 +689,61 @@ def test_audit_log_failure_abandons_pre_worker_slot(http_server, monkeypatch, wa
     assert tasks.slots_in_use() == 0
 
 
+@pytest.mark.parametrize("during_drain", [False, True])
+@pytest.mark.parametrize("wait", [False, True])
+def test_late_audit_is_authorization_only_and_never_starts_refused_work(http_server, monkeypatch, during_drain, wait):
+    entered, unblock, cancelled = threading.Event(), threading.Event(), threading.Event()
+    lines, calls, responses = [], [], []
+
+    def write(data):
+        entered.set()
+        assert unblock.wait(3)
+        lines.append(data.decode())
+        return len(data)
+
+    audit = http_api.diagnostics.Audit(write)
+
+    def observe_cancellation():
+        if tasks.is_draining():
+            cancelled.set()
+            return True
+        return False
+
+    def record(message, **_):
+        return audit.record(message, timeout=2 if during_drain else 0.1, cancelled=observe_cancellation)
+
+    monkeypatch.setattr(http_api.diagnostics, "audit", record)
+    monkeypatch.setattr(tasks, "run_and_record", lambda *_a, **_kw: calls.append("sync"))
+    monkeypatch.setattr(tasks, "run_in_background", lambda *_a, **_kw: calls.append("async"))
+    worker = threading.Thread(
+        target=lambda: responses.append(request(http_server.server_port, "/run", json.dumps({"wait": wait}).encode()))
+    )
+    worker.start()
+    try:
+        assert entered.wait(2)
+        assert tasks.slots_in_use() == 1
+        if during_drain:
+            tasks.begin_draining()
+            assert cancelled.wait(2)
+        worker.join(2)
+        assert not worker.is_alive()
+        assert responses[0][0] == 503
+        assert http_server.response_released.wait(2)
+        assert tasks.slots_in_use() == 0
+        assert calls == []
+        assert lines == []  # The sink is still blocked after refusal.
+    finally:
+        unblock.set()
+        worker.join(2)
+        audit.pending.join()
+    assert len(lines) == 1
+    assert "authorization checked for" in lines[0]
+    assert "; execution pending" in lines[0]
+    assert "granted to" not in lines[0]
+    assert calls == []
+    assert tasks.slots_in_use() == 0
+
+
 def test_watchdog_start_failure_precedes_serving(monkeypatch):
     closed = []
 

@@ -80,6 +80,10 @@ ERROR_QUOTE_CHARS = 500
 class ApiError(RuntimeError):
     """The API server answered non-2xx."""
 
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 def _k8s_api() -> str:
     """API base URL from in-cluster env vars (IPv6-safe — OSDC EKS is IPv6-only)."""
@@ -130,7 +134,7 @@ def api_request(method: str, path: str, body: dict | None = None, content_type: 
             payload = resp.read(MAX_RESULT_BYTES)
     except urllib.error.HTTPError as exc:
         detail = exc.read(MAX_ERROR_BYTES).decode(errors="replace")[:ERROR_QUOTE_CHARS] if hasattr(exc, "read") else ""
-        raise ApiError(f"{method} {path} -> {exc.code}: {detail}") from None
+        raise ApiError(f"{method} {path} -> {exc.code}: {detail}", status_code=exc.code) from None
     try:
         return json.loads(payload or b"{}")
     except ValueError as exc:
@@ -255,7 +259,10 @@ def delete_claim(task_id: str) -> None:
         api_request("DELETE", f"{CLAIMS_PATH}/sandbox-task-{task_id}", body={"propagationPolicy": "Background"})
     except Exception as exc:
         # Cleanup failure must not replace a completed task's result or output files.
+        # Status is safe to log; API response bodies and arbitrary exception text
+        # can contain request data or credentials and must stay out of diagnostics.
+        status = f" HTTP {exc.status_code}" if isinstance(exc, ApiError) and exc.status_code is not None else ""
         diagnostics.emit(
             f"[sandbox-dispatcher] delete sandbox-task-{task_id} failed "
-            f"(shutdownTime will collect it): {type(exc).__name__}"
+            f"(shutdownTime will collect it): {type(exc).__name__}{status}"
         )

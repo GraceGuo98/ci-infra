@@ -55,6 +55,10 @@ class Audit:
     A failed/timed-out ack prevents task execution. One blocked daemon can retain
     one record; the fixed queue bounds memory and rejects further submissions.
     Diagnostics use stderr and cannot interleave with these records.
+
+    A write already in progress can finish after a timeout or cancellation. Records
+    must describe authorization checks, not execution or admission commitments:
+    even a successful acknowledgement only permits the caller to attempt execution.
     """
 
     def __init__(self, write=None):

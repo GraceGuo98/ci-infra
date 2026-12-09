@@ -63,7 +63,7 @@ Internal recipes (prefixed `_`, called from other recipes; documented here becau
 ### Environment variables that control deploy behavior
 
 - `OSDC_CONFIRM=yes|no|ask` (default `ask`) — non-interactive confirmation for `just deploy` and `just deploy-base` plans.
-- `OSDC_TAINT_NODES=yes|no|ask` (default `ask`) — auto-taint ARC runner nodes after `just deploy`. The deploy recipe consults this only when `recycle_karpenter_nodes != true`; under recycle, tainting is skipped unconditionally (nodes are already being destroyed).
+- `OSDC_TAINT_NODES=yes|no|ask` (default `ask`) — auto-taint ARC runner nodes after `just deploy`. The deploy recipe consults this only when `recycle_karpenter_nodes != true`; under recycle (including the agent-sandbox recycle skip), tainting is skipped unconditionally.
 - `OSDC_SMOKE=yes|no|ask` (default `ask`) — auto-run smoke tests at end of `just deploy`.
 - `OSDC_DRAIN_TIMEOUT_SECS=<seconds>` (default `3600`) — wait budget for `just drain-runners` while in-flight runner pods finish before declaring stragglers and exiting non-zero. The `osdc-drain.yml` workflow sets it from its `drain_timeout_minutes` input (default 60, max 100, to stay inside the 2 h AWS session).
 - `OSDC_UNTAINT_NODES=yes|no` (default `yes`) — controls whether `just resume-runners` removes the refresh taint from runner nodes at the end. Set `no` to leave the taint in place for a separate `just untaint-nodes` step. Mirrors `OSDC_TAINT_NODES` on the `drain-runners` side.
@@ -169,10 +169,11 @@ Smoke tests verify that what was deployed is actually working: Helm releases are
   - `helpers/nodes.py` — node-churn helpers (unstable nodes, disruption taints)
   - `helpers/retry.py` — `retry_with_backoff` primitive
   - `helpers/k8s_asserts.py` — DaemonSet / Deployment readiness assertions
+  - `helpers/daemonset_per_node.py` — `assert_daemonset_every_node_ready()`: every non-deleting node has a Ready pod at the DaemonSet's current revision; fails fast on a failing init container (for fail-closed DaemonSets such as `nfsd-mitigation`)
   - `helpers/remote.py` — Mimir / Loki query helpers with skip-on-network-failure semantics
   - `helpers/__init__.py` re-exports everything (`from helpers import X` works without naming the submodule)
 - Each module's `tests/smoke/conftest.py` re-exports the root conftest: `from smoke_conftest import *`
-- DaemonSet checks use `assert_daemonset_healthy()` which tolerates mismatches caused by nodes in transition (new, NotReady, or being deleted). Deployment checks use `assert_deployment_ready()` which has a 90-second rollout-completion window followed by the standard `retry_with_backoff` schedule once the rollout finishes but replicas still aren't ready
+- DaemonSet checks use `assert_daemonset_healthy()` which tolerates mismatches caused by nodes in transition (new, NotReady, or being deleted); a DaemonSet that must be proven on every node uses `assert_daemonset_every_node_ready()` instead. Deployment checks use `assert_deployment_ready()` which has a 90-second rollout-completion window followed by the standard `retry_with_backoff` schedule once the rollout finishes but replicas still aren't ready
 - **Retry primitive**: `retry_with_backoff(check, refresh=None, delays=None)` is the canonical retry abstraction for smoke tests. Retries only on `AssertionError` — other exceptions propagate immediately. Optional `refresh` callable runs between attempts to re-fetch live state. Re-raises the LAST `AssertionError` after exhaustion.
 - **Backoff schedule** (resolved at module load time from `os.environ.get("CI")`):
   - **Local** (default): 6 attempts total — 1 initial + 5 retries. Sleeps `[10, 17, 28.9, 49.1, 83.4]` seconds. Worst-case sleep budget per assertion: ~188s.
