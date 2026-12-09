@@ -2228,8 +2228,10 @@ build-agent-sandbox-ami cluster *args:
 
     echo ""
     echo "Built. The ai-sandbox fleet picks it up on the next node launch;"
-    echo "existing nodes keep their current AMI until they are recycled:"
-    echo "    just recycle-nodes $CLUSTER"
+    echo "existing nodes keep their current AMI until a separately planned node refresh."
+    echo "Before refreshing nodes, finish sandbox tasks, collect results and preserve runner callers."
+    echo "Do not run just recycle-nodes $CLUSTER while work is in flight: it deletes ALL Karpenter NodeClaims."
+    echo "See modules/agent-sandbox/README.md (Dispatcher shutdown) for the maintenance limits."
 
 # Bake the Windows GPU AMI in a region of the current AWS account; set the printed ID as windows.ami_id
 bake-windows-ami region *args:

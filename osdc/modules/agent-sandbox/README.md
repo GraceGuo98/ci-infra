@@ -693,6 +693,9 @@ prune a held response. Diagnostic backpressure cannot block delivery. There is n
 shared capacity ledger, global 429, task migration or durable asynchronous result
 store. Async results must be collected from the original live replica; Service routing
 and restart do not guarantee their retrieval. Full-load lossless rolling is not promised.
+At high load, draining old replicas retain task resources while new replicas admit
+work, so the namespace quota may reject task Pods. Use a low-load rollout window or
+separately validated shared-capacity coordination; that coordination belongs to PR B.
 
 **First upgrade:** an old image cannot acquire the new signal handler or Pod hooks.
 To protect old work, schedule a low-traffic maintenance window, pause new submissions,
@@ -712,10 +715,17 @@ scheduled separately. Explicit `just recycle-nodes` remains destructive and unch
 it is not a safe in-flight-delivery operation. No full/base/module maintenance
 transaction, private Tofu plan, AWS identity gate or manual CI approval is introduced.
 
+The automatic recycle skip checks only the current module list. Removing or renaming
+`agent-sandbox` in `clusters.yaml` does not uninstall its live resources and can re-enable
+automatic all-node recycling. Before retirement, pause submissions, finish requests,
+collect async results and explicitly remove the live installation through a reviewed
+maintenance procedure. Keep the module enabled until that work is complete; do not
+use a configuration-only removal as a safe way to retire task or caller nodes.
+
 ### Candidate-client acceptance (separate staging authorization)
 
 Use an independent, authorized ARC workflow with
-`uses: GraceGuo98/ci-infra/osdc/modules/agent-sandbox/action@<full-40-character-candidate-SHA>`,
+`uses: <candidate-owner>/<candidate-repository>/osdc/modules/agent-sandbox/action@<full-40-character-candidate-SHA>`,
 an approved manifest, `wait: true`, and an approved multi-minute task that writes
 known output bytes under `/workspace/outputs`. The existing action exposes `task-id`,
 `result-file` and `outputs-dir` for checking the response, file sizes and SHA256 hashes.

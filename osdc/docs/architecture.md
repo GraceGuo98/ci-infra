@@ -101,12 +101,14 @@ just deploy <cluster-id>
 │   └── modules/<mod>/deploy.sh                      ← if exists
 │
 └── post-deploy (driven by clusters.yaml + env vars)
-    ├── recycle-nodes      ← if recycle_karpenter_nodes=true (staging default; replaces all Karpenter nodes for fresh userData/AMI)
-    ├── taint-nodes        ← unless recycling; OSDC_TAINT_NODES=yes|no|ask (default: ask; production default)
+    ├── recycle-nodes      ← if recycle_karpenter_nodes=true, except when agent-sandbox is enabled; replaces all Karpenter nodes
+    ├── taint-nodes        ← if recycle_karpenter_nodes is not true; skipping sandbox recycling does not enable tainting
     └── smoke              ← OSDC_SMOKE=yes|no|ask (default: ask)
 ```
 
 Every `deploy`, `deploy-base`, and `deploy-module` invocation also writes start/finish ConfigMaps to the `osdc-system` namespace; surface them via `just deploy-history <cluster>` and `just deploy-status <cluster>`.
+
+Sandbox clusters need separately planned AMI/user-data node refresh. Explicit `just recycle-nodes` remains destructive to task and caller nodes; dispatcher readiness does not prove in-flight result delivery. See [dispatcher shutdown limits](../modules/agent-sandbox/README.md#dispatcher-shutdown).
 
 ## Terraform State Architecture
 

@@ -99,6 +99,7 @@ spec:
             - name: DRAIN_TIMEOUT_SECONDS
               value: "2280"
             - name: DRAIN_SETTLE_SECONDS
+              # Keep this value in sync with the preStop sleep below.
               value: "30"
             # Whether a request with NO Authorization header is refused. A token that IS
             # presented is always verified whatever this says, so this governs one case:
@@ -137,6 +138,7 @@ spec:
                 # PID 1 is the exec-form Python ENTRYPOINT, with the same non-root UID.
                 # Stop admission BEFORE waiting for endpoint removal. The later kubelet
                 # SIGTERM is harmless; neither signal restarts the application deadline.
+                # Keep sleep in sync with DRAIN_SETTLE_SECONDS; tests verify both.
                 command: ["/bin/sh", "-c", "kill -TERM 1; sleep 30"]
           securityContext:
             runAsNonRoot: true

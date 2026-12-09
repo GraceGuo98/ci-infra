@@ -51,7 +51,11 @@ just build-agent-sandbox-ami <cluster> -var gvisor_release=20260901
 ```
 
 AMIs are regional: build once per cluster region. Existing nodes keep their
-current AMI until recycled (`just recycle-nodes <cluster>`).
+current AMI until a separately planned node refresh. Automatic full-deploy recycling
+is skipped when `agent-sandbox` is enabled; schedule AMI/user-data refresh separately.
+`just recycle-nodes <cluster>` deletes **all** Karpenter NodeClaims, including task
+and caller-runner nodes. Pause submissions, finish tasks and collect results before
+planned destructive maintenance; see [dispatcher shutdown limits](../agent-sandbox/README.md#dispatcher-shutdown).
 
 The build launches an instance with IMDSv2 required — an org SCP denies
 `ec2:RunInstances` otherwise — and the resulting AMI is IMDSv2-only, which is what

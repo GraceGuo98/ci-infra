@@ -111,7 +111,7 @@ To create a new module: make a directory under `modules/`, add any of the files 
 
 Reading cluster config in scripts: `uv run scripts/cluster-config.py <cluster-id> <dot.path> [default]`. Supports nested paths (e.g., `harbor.core_replicas`). Falls back to `defaults:` section, then optional third argument.
 
-**`recycle_karpenter_nodes: true`** (cluster-level config, e.g. `meta-staging-aws-ue1`, `meta-staging-aws-ue2`): when set, `just deploy` calls `just recycle-nodes "$CLUSTER"` automatically after modules deploy and **skips** the ARC node-tainting step (tainting is pointless when nodes are being destroyed).
+**`recycle_karpenter_nodes: true`** (cluster-level config, e.g. `meta-staging-aws-ue1`, `meta-staging-aws-ue2`): `just deploy` recycles after modules deploy **unless `agent-sandbox` is enabled**. The sandbox skip preserves the configured value and does not enable ARC tainting. Arrange AMI/user-data refresh separately; manual `just recycle-nodes` still deletes all task/caller NodeClaims and requires planned maintenance after work and results are collected.
 
 **`proactive_capacity_max: <int>`** (cluster-level): caps the warm-pool placeholder pairs the runner-set scaler will provision ahead of demand. Staging clusters set this to `0` to disable pre-provisioning entirely. See `docs/arc-fork-build-deploy.md` for how this is plumbed into the controller (`CAPACITY_AWARE_PROACTIVE_CAPACITY`).
 
@@ -244,7 +244,7 @@ Monitoring deploy order is strict: (1) namespace + DCGM DaemonSet via kustomizat
 - `region` — AWS region for the cluster (e.g. `us-west-2`).
 - `cluster_name` — EKS cluster name (used in IAM roles, ECR repo names, kubeconfig alias).
 - `state_bucket` — S3 bucket holding terraform state for THIS cluster (`s3://<state_bucket>/<cluster-id>/...`).
-- `recycle_karpenter_nodes: true|false` — when true, `just deploy` runs `just recycle-nodes` after modules and skips ARC taint-nodes.
+- `recycle_karpenter_nodes: true|false` — when true, `just deploy` recycles after modules unless `agent-sandbox` is enabled; ARC taint stays skipped even when sandbox recycling is skipped. Manual node refresh is separate destructive maintenance.
 - `access_config:` — EKS authentication mode + cluster-admin access entries:
   ```yaml
   access_config:

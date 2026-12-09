@@ -156,6 +156,8 @@ The `OSDC: Drain cluster` workflow sets it from its `drain_timeout_minutes` inpu
 
 `recycle-nodes` deletes all Karpenter `NodeClaims`, forcing Karpenter to reprovision on demand. Use after AMI/userData changes when you do not need to preserve in-flight jobs. Staging runs this automatically at the end of `just deploy` (driven by `recycle_karpenter_nodes: true` in `clusters.yaml`), except when `agent-sandbox` is enabled: then automatic recycling is skipped to preserve task Pods and runner callers. This skip does not enable the alternative ARC taint branch. Arrange AMI/userData node refresh separately. Explicit `just recycle-nodes` retains its destructive behavior and requires planned maintenance.
 
+Removing `agent-sandbox` from the module list does not uninstall it and can re-enable automatic recycling. Before removing or renaming that configuration, pause submissions, finish requests, collect results and explicitly retire the live resources through reviewed maintenance; see [dispatcher shutdown limits](../modules/agent-sandbox/README.md#dispatcher-shutdown).
+
 ### Read-only debugging
 
 ```bash
