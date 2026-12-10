@@ -1,11 +1,12 @@
 # Cluster-side enforcement of the task-pod isolation contract.
 #
 # Every isolation property of a task pod — gVisor, no service-account token, no volumes,
-# the task image and nothing else — comes from the sandbox-task SandboxTemplate, and the
-# agent-sandbox controller turns each of the dispatcher's SandboxClaims into a pod from
-# it. This file is the second copy of that contract, in the API server, so that a bad
-# template edit, a controller bug or a compromised dispatcher is rejected rather than
-# trusted. It is deliberately redundant with sandbox-template.yaml — that is the point.
+# the task image and nothing else — comes from the sandbox size SandboxTemplates
+# (scripts/sandbox-template.yaml.tpl, one per size), and the agent-sandbox controller turns
+# each of the dispatcher's SandboxClaims into a pod from one. This file is the second copy
+# of that contract, in the API server, so that a bad template edit, a controller bug or a
+# compromised dispatcher is rejected rather than trusted. It is deliberately redundant
+# with the template — that is the point.
 #
 # It is also what makes it safe to put OIDC verification inside the dispatcher process
 # rather than in a separate pod in front of it: the worst case of a parser bug there is
@@ -19,7 +20,7 @@
 #     was written. The label comes from the template; a claim cannot set it (the claims
 #     policy forbids pod metadata).
 #   - agent-sandbox-task-claims checks claims created BY THE DISPATCHER'S SERVICE ACCOUNT:
-#     they may only name the sandbox-task pool and must expire.
+#     they may only name the warm pool of the size they are labelled with, and must expire.
 #
 # WHAT IT STILL DOES NOT COVER, so nobody reads more into it than it does:
 #   - It does not stop a task pod REACHING the API server, and NetworkPolicy does not
@@ -75,7 +76,7 @@ spec:
     # inherit sandbox-agent — it gets `default`, which is a token-mounting account.
     - expression: "has(variables.pod.runtimeClassName) && variables.pod.runtimeClassName == 'gvisor'"
       reason: Forbidden
-      message: "task pods must set runtimeClassName: gvisor (this is also what confines them to the ai-sandbox fleet)"
+      message: "task pods must set runtimeClassName: gvisor (this is also what confines them to gVisor nodes)"
     - expression: "has(variables.pod.serviceAccountName) && variables.pod.serviceAccountName == 'sandbox-agent'"
       reason: Forbidden
       message: "task pods must run as serviceAccountName: sandbox-agent, which holds no RBAC"
@@ -85,7 +86,7 @@ spec:
 
     # --- Placement: the RuntimeClass node selector only binds a cooperating scheduler --
     #
-    # runtimeClassName above is what stamps the ai-sandbox nodeSelector onto the pod, but
+    # runtimeClassName above is what stamps the gVisor nodeSelector onto the pod, but
     # that is honoured by the scheduler, not by the kubelet. A pod that names its own
     # scheduler, or pins nodeName outright, is placed without anyone consulting it — and
     # a task pod on a base node sits beside the dispatcher's projected token.
@@ -99,9 +100,11 @@ spec:
     - expression: "!has(variables.pod.nodeName) || request.operation == 'UPDATE'"
       reason: Forbidden
       message: "task pods must not pin nodeName — it bypasses the scheduler, and with it the RuntimeClass node selector"
-    - expression: "!has(variables.pod.schedulerName) || variables.pod.schedulerName == 'default-scheduler'"
+    # bin-pack-scheduler (modules/bin-pack-scheduler) is a stock kube-scheduler with only
+    # its scoring changed to MostAllocated, so it honours the node selector the same way.
+    - expression: "!has(variables.pod.schedulerName) || variables.pod.schedulerName in ['default-scheduler', 'bin-pack-scheduler']"
       reason: Forbidden
-      message: "task pods must use the default scheduler — an alternate scheduler need not honour the RuntimeClass node selector"
+      message: "task pods must use the default scheduler or bin-pack-scheduler — another scheduler need not honour the RuntimeClass node selector"
 
     # --- No path from the pod to the node or to another pod's data -----------------
     - expression: >-
@@ -191,10 +194,10 @@ spec:
     #
     # These rules check that limits are DECLARED, and that requests equal them. They put
     # no ceiling on the VALUES, so one admitted task can still size itself to the whole
-    # namespace quota (26 CPU / 50Gi memory / 248Gi ephemeral in quota.yaml) and starve
+    # namespace quota (362 CPU / 662Gi memory / 1205Gi ephemeral in quota.yaml) and starve
     # every other task — a denial of service against ourselves, not an escape, which is
     # why it is a follow-up rather than a rule here: a ceiling means a second copy of the
-    # slot size in sandbox-template.yaml, and comparing quantities needs CEL's quantity()
+    # slot size in the size defs, and comparing quantities needs CEL's quantity()
     # library, which only a cluster can evaluate.
     #
     # The quota already rejects a pod that declares no limits, since it tracks limits.*
@@ -293,8 +296,8 @@ spec:
 ---
 # What the dispatcher may put in a SandboxClaim. The claim is the only object it writes,
 # so this is the whole of what a compromised dispatcher can ask the agent-sandbox
-# controller for: a pod from the sandbox-task template, nothing added to it, gone by a set
-# time. The pod itself is then checked by the Pod pass above.
+# controller for: a pod from one sandbox size's template, nothing added to it, gone by a
+# set time. The pod itself is then checked by the Pod pass above.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -315,9 +318,13 @@ spec:
         operations: ["CREATE", "UPDATE"]
         resources: ["sandboxclaims"]
   validations:
-    - expression: "object.spec.warmPoolRef.name == 'sandbox-task'"
+    # One warm pool per sandbox size, `sandbox-<size>`, all created by deploy.sh (the
+    # dispatcher cannot create pools), and the claim's size label must name the same size.
+    - expression: >-
+        has(object.metadata.labels) && 'osdc.io/sandbox-size' in object.metadata.labels &&
+        object.spec.warmPoolRef.name == 'sandbox-' + object.metadata.labels['osdc.io/sandbox-size']
       reason: Forbidden
-      message: "task claims must draw from the sandbox-task warm pool"
+      message: "task claims must draw from the warm pool of the size they are labelled with"
     # The task's inputs go over the sandboxd call, never into the pod: env baked into a
     # pod is replayed by every replacement pod the controller creates. The template's
     # envVarsInjectionPolicy says the same; this does not rely on it.

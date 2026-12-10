@@ -1,7 +1,7 @@
 """The task admission policies, checked against the pod and claim this module really makes.
 
-admissionpolicy.yaml is a second copy of the isolation contract that sandbox-template.yaml
-already spells out, written in CEL and enforced by the API server. Two copies of one
+admissionpolicy.yaml is a second copy of the isolation contract that the size templates
+(scripts/sandbox-template.yaml.tpl) already spell out, written in CEL and enforced by the API server. Two copies of one
 contract drift, and the way they drift is silent: the template changes, the cluster starts
 rejecting every task pod, and the first symptom is a dispatch error in production.
 
@@ -26,6 +26,7 @@ import copy
 import datetime
 import hashlib
 import re
+import sys
 from pathlib import Path
 
 import kube
@@ -37,7 +38,8 @@ POLICY_PATH = MODULE / "kubernetes" / "base" / "admissionpolicy.yaml"
 DEPLOY_SH = MODULE / "deploy.sh"
 DISPATCHER_MANIFEST = MODULE / "kubernetes" / "base" / "dispatcher.yaml"
 KUSTOMIZATION = MODULE / "kubernetes" / "base" / "kustomization.yaml"
-TEMPLATE_PATH = MODULE / "kubernetes" / "base" / "sandbox-template.yaml"
+sys.path.insert(0, str(MODULE / "scripts"))
+import generate_sizes  # noqa: E402
 
 
 def _deployed_image_repository() -> str:
@@ -94,7 +96,8 @@ def claim_policy(documents):
 
 def _template_pod(image: str = GOOD_IMAGE) -> dict:
     """The SandboxTemplate's pod, with the image deploy.sh would substitute."""
-    template = next(d for d in yaml.safe_load_all(TEMPLATE_PATH.read_text()) if d["kind"] == "SandboxTemplate")
+    objects, _sizes_json = generate_sizes.render(generate_sizes.load_defs())
+    template = next(d for d in yaml.safe_load_all(objects) if d["kind"] == "SandboxTemplate")
     pod = copy.deepcopy(template["spec"]["podTemplate"])
     for c in pod["spec"]["containers"]:
         c["image"] = c["image"].replace("__AGENT_IMAGE__", image)
@@ -131,7 +134,7 @@ def _nodename_rule(spec: dict, *, operation: str) -> bool:
 # makes drift loud: reword a message in the policy and this test names the rule that lost
 # its mirror.
 MIRRORS = {
-    "task pods must set runtimeClassName: gvisor (this is also what confines them to the ai-sandbox fleet)": (
+    "task pods must set runtimeClassName: gvisor (this is also what confines them to gVisor nodes)": (
         lambda p: _pod(p).get("runtimeClassName") == "gvisor",
         lambda: a_pod(runtimeClassName="runc"),
     ),
@@ -151,8 +154,8 @@ MIRRORS = {
         lambda p: _nodename_rule(_pod(p), operation="CREATE"),
         lambda: a_pod(nodeName="ip-10-0-0-1"),
     ),
-    "task pods must use the default scheduler — an alternate scheduler need not honour the RuntimeClass node selector": (
-        lambda p: _pod(p).get("schedulerName", "default-scheduler") == "default-scheduler",
+    "task pods must use the default scheduler or bin-pack-scheduler — another scheduler need not honour the RuntimeClass node selector": (
+        lambda p: _pod(p).get("schedulerName", "default-scheduler") in {"default-scheduler", "bin-pack-scheduler"},
         lambda: a_pod(schedulerName="my-scheduler"),
     ),
     "task pods must declare no volumes — see the module README before adding one": (
@@ -289,7 +292,7 @@ def test_every_validation_has_a_mirror(policy):
 
 @pytest.mark.parametrize("message", sorted(MIRRORS))
 def test_the_task_template_pod_satisfies_the_policy(message):
-    """What sandbox-template.yaml declares today would be admitted."""
+    """What the size templates declare today would be admitted."""
     predicate, _ = MIRRORS[message]
     assert predicate(a_pod()), f"the SandboxTemplate pod violates: {message}"
 
@@ -449,11 +452,11 @@ def test_the_pod_pass_is_unconditional(policy):
 # and decide whether it still describes the rule. Re-pin deliberately, never by pasting the
 # digest the failure prints without reading the diff it is telling you about.
 EXPRESSION_DIGESTS = {
-    "task pods must set runtimeClassName: gvisor (this is also what confines them to the ai-sandbox fleet)": "93161384aabc",
+    "task pods must set runtimeClassName: gvisor (this is also what confines them to gVisor nodes)": "93161384aabc",
     "task pods must run as serviceAccountName: sandbox-agent, which holds no RBAC": "2779cb7d8a6b",
     "task pods must set automountServiceAccountToken: false — a mounted token is API access from inside the sandbox": "224303faac17",
     "task pods must not pin nodeName — it bypasses the scheduler, and with it the RuntimeClass node selector": "8e885c64824f",
-    "task pods must use the default scheduler — an alternate scheduler need not honour the RuntimeClass node selector": "d76e4a690cdc",
+    "task pods must use the default scheduler or bin-pack-scheduler — another scheduler need not honour the RuntimeClass node selector": "59f0b6a1a4a5",
     "task pods must not share host namespaces (hostNetwork/hostPID/hostIPC)": "1cafda1b80d7",
     "task pods must declare no volumes — see the module README before adding one": "0ad2da654e90",
     "task pods must claim no devices — a resource claim can attach host hardware and its mounts": "164b13576611",
@@ -614,11 +617,13 @@ def test_the_jwks_configmap_ships_with_no_data(documents):
 # expression pinned by digest.
 
 
-def a_claim(**spec_overrides) -> dict:
+def a_claim(labels: dict | None = None, **spec_overrides) -> dict:
     """claim_manifest() as the policy sees it: the API server has set creationTimestamp."""
     now = datetime.datetime.now(datetime.UTC)
-    claim = kube.claim_manifest("abc123456789", now)
+    claim = kube.claim_manifest("abc123456789", "l-x86iavx512-6-11", now)
     claim["metadata"]["creationTimestamp"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if labels is not None:
+        claim["metadata"]["labels"] = labels
     claim["spec"].update(spec_overrides)
     return claim
 
@@ -630,9 +635,12 @@ def _claim_lifetime_s(claim: dict) -> float:
 
 
 CLAIM_MIRRORS = {
-    "task claims must draw from the sandbox-task warm pool": (
-        lambda c: c["spec"]["warmPoolRef"]["name"] == "sandbox-task",
-        lambda: a_claim(warmPoolRef={"name": "some-other-pool"}),
+    "task claims must draw from the warm pool of the size they are labelled with": (
+        lambda c: (
+            "osdc.io/sandbox-size" in c["metadata"].get("labels", {})
+            and c["spec"]["warmPoolRef"]["name"] == "sandbox-" + c["metadata"]["labels"]["osdc.io/sandbox-size"]
+        ),
+        lambda: a_claim(warmPoolRef={"name": "sandbox-another-size"}),
     ),
     "task claims must inject no env — the task's inputs go over the sandboxd call": (
         lambda c: not c["spec"].get("env"),
@@ -660,7 +668,7 @@ CLAIM_MIRRORS = {
 }
 
 CLAIM_EXPRESSION_DIGESTS = {
-    "task claims must draw from the sandbox-task warm pool": "d42db9fc7d38",
+    "task claims must draw from the warm pool of the size they are labelled with": "8f2d7ce4c35b",
     "task claims must inject no env — the task's inputs go over the sandboxd call": "52fb84bdc236",
     "task claims must request no volumes": "8c86a51e84f6",
     "task claims must add no pod labels or annotations": "4355e9e17f8a",
@@ -690,6 +698,11 @@ def test_the_claim_the_dispatcher_builds_satisfies_the_policy(message):
 def test_each_claim_rule_rejects_its_own_violation(message):
     predicate, violating = CLAIM_MIRRORS[message]
     assert not predicate(violating()), f"mirror does not actually enforce: {message}"
+
+
+def test_a_claim_without_a_size_label_is_rejected():
+    predicate, _ = CLAIM_MIRRORS["task claims must draw from the warm pool of the size they are labelled with"]
+    assert not predicate(a_claim(labels={"osdc.io/module": "agent-sandbox"}))
 
 
 def test_the_claim_lifetime_cap_admits_the_deadline_the_dispatcher_deploys(claim_policy):

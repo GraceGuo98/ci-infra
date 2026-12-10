@@ -29,7 +29,7 @@ actually holds (see *Limitations*).
    │   • no AWS identity, never clones, never prompts a model                │
    │                       │ claim + sandboxd call                           │
    │                       ▼                                                 │
-   │ [UNTRUSTED] sandbox-task-<id>   pod from the sandbox-task template,     │
+   │ [UNTRUSTED] sandbox-task-<id>   pod from its size's sandbox template,   │
    │   runtimeClassName: gvisor, running sandboxd until the dispatcher asks  │
    │   • one task then exits; no credentials, no K8s token                   │
    │   • http ─────────► sigv4-proxy (signs Bedrock with IRSA)               │
@@ -41,9 +41,10 @@ actually holds (see *Limitations*).
 ```
 
 Concurrency comes from Karpenter rather than from replicas: N concurrent requests are
-N task pods, 3 fit per fleet node, and a pending pod adds one. The ceiling is
-`MAX_CONCURRENT_TASKS` per dispatcher replica (2 x 6) and the namespace
-`ResourceQuota` (12 slots) behind it — past that a caller gets `429 at capacity`.
+N task pods, one per fleet node, and a pending pod adds one. The ceiling is
+`MAX_CONCURRENT_TASKS` per dispatcher replica (3 x 20 = 60 tasks), with the namespace
+`ResourceQuota` sized behind it — past that a caller gets `429 at capacity`, which the
+action retries.
 
 - **Isolation:** `nodepools-agent-sandbox` nodes boot from a custom AMI with
   gVisor (runsc) baked in; the `gvisor` RuntimeClass pins task pods there. IMDS
@@ -360,9 +361,11 @@ release in `kubernetes/controller/kustomization.yaml`.
 
 ## How a task runs
 
-1. The dispatcher creates a `SandboxClaim` against the `sandbox-task` warm pool: the pool
-   name and a `shutdownTime` (the deadline plus a minute), nothing about the task.
-2. The controller turns it into a pod from `kubernetes/base/sandbox-template.yaml`. The
+1. The dispatcher creates a `SandboxClaim` against its manifest's size's warm pool,
+   `sandbox-<size>` (see [Sandbox sizes](#sandbox-sizes)): the pool name, the size label and
+   a `shutdownTime` (the deadline plus a minute), nothing about the task.
+2. The controller turns it into a pod from that size's template, rendered from
+   `scripts/sandbox-template.yaml.tpl`. The
    pod runs `sandboxd`, not the task. The pool is at 0 replicas, so today every claim
    is a cold start; warm pods are a replica change away.
 3. When the claim is Ready, the dispatcher calls the pod's `sandboxd`
@@ -625,28 +628,91 @@ For PR-triggered callers, run the whole call — `/run` and the apply step — i
 `workflow_run` job on the default branch, fed only the PR number by the untrusted stage;
 never apply an artifact produced by another job.
 
+## Sandbox sizes
+
+Each size is a def in `defs/`, one file per size, written as a runner def
+(`modules/arc-runners/defs`) plus `runtime`, with the same field names and meanings:
+
+```yaml
+sandbox:
+  name: l-x86iavx512-6-11     # also the file name
+  instance_type: c7a.2xlarge  # an instance type its fleet runs
+  node_fleet: ai-sandbox      # a fleet in nodepools-agent-sandbox/defs
+  disk_size: 20               # GiB of ephemeral storage
+  vcpu: 6
+  memory: 11Gi
+  gpu: 0                      # only 0 for now
+  runtime: gvisor             # only gvisor
+```
+
+`deploy.sh` runs `scripts/generate_sizes.py`, which turns each def into a SandboxTemplate
+and a warm pool named `sandbox-<size>` (from `scripts/sandbox-template.yaml.tpl`, with
+requests equal to limits from the def) and lists them all in the `sandbox-sizes` ConfigMap.
+The output lands in `generated/` and is applied with the rest of the module.
+
+| Size | vCPU / memory | Per c7a.2xlarge | Used by |
+|---|---|---|---|
+| `l-x86iavx512-6-11` | 6 / 11 GiB | 1, alone on its node | every manifest (the default) |
+
+A manifest picks its size with `sandbox.size` (default `l-x86iavx512-6-11`, today the only
+one), so a size added later is opted into per manifest:
+
+```yaml
+sandbox:
+  repos: [pytorch/pytorch]
+  size: l-x86iavx512-6-11
+```
+
+The dispatcher refuses to start if a manifest names a size with no pool, and
+`dispatcher/test_manifest.py` fails first if it names one with no def.
+
+The generator fails the deploy on a def that is malformed, carries a runner capacity field
+(`max_runners`, `proactive_capacity`, ...: nothing here would enforce them), asks for a GPU
+or another runtime, names a fleet or instance type the gVisor fleets do not have, or does
+not fit once on its instance type. Fit counts the node's kube-reserved, eviction and fleet
+daemonsets: 0.74 vCPU / 1338 MiB on a sandbox node
+(`FLEET_DAEMONSET_MEASURED`), plus whatever the repo's daemonset scan has grown by since,
+so a daemonset gaining requests changes the pinned packing and fails CI.
+
+A GPU size needs more than a def: its own fleet with a GPU gVisor image, a RuntimeClass of
+its own (`gvisor-gpu`: GPU mode needs a different handler), the generator accepting
+`gpu` above 0, and the pod admission policy allowing `nvidia.com/gpu`.
+
+To add a size: add `defs/<name>.yaml`, check how many fit per node with
+`generate_sizes.slots_per_node` and pin that in `scripts/test_generate_sizes.py`
+(`test_packing_is_pinned`), and redo the quota (see [Capacity](#capacity)) if it is the
+largest slot.
+
 ## Capacity
 
-A sandbox slot is **2 vCPU / 4 GiB / 20 GiB disk with requests == limits** (Guaranteed QoS), so
-capacity per node is a division rather than a guess — and one untrusted sandbox
-can't burst into another's CPU. **3 slots per `c7a.2xlarge`** fleet node:
+A sandbox slot is **6 vCPU / 11 GiB / 20 GiB disk with requests == limits** (Guaranteed
+QoS), so capacity per node is a division rather than a guess. **One slot per
+`c7a.2xlarge`** fleet node, and what it leaves is too little for a second, so a sandbox
+never shares its node with another:
 
 | | vCPU | MiB |
 |---|---|---|
 | allocatable (8 vCPU / 16 GiB, maxPods 58) | 7.91 | 14624 |
-| less fleet daemonsets (`alloy-logging` 0.51/1074, `hf-cache-mount` 0.11/672, rest ~0.30/396) | 0.92 | 2142 |
-| free for sandboxes | 7.00 | 12482 |
-| ÷ slot (2 vCPU / 4 GiB) | **3** | **3** |
+| less fleet daemonsets (`alloy-logging` 0.51/1074, rest ~0.23/264) | 0.74 | 1338 |
+| free for sandboxes | 7.17 | 13286 |
+| less one slot (6 vCPU / 11 GiB) | **1.17** | **2022** |
 
 Both numbers are measured on a live node — AWS-advertised specs overstate usable
 memory, and `allocatable` already nets out kube-reserved, which scales with
-`maxPods`. Don't scale this table linearly when changing instance size.
+`maxPods`. The daemonset row was measured on a staging sandbox node on 2026-12-09;
+`hf-cache-mount` does not run there, since task pods never mount the HF cache. Don't
+scale this table linearly when changing instance size. CPU is whole cores because the
+static CPU manager pins them, so 6 is the most that fits.
 
-Memory is the tighter dimension: ~194 MiB spare beyond the 3rd slot, so a
-cluster-wide daemonset gaining ~200 MiB of requests silently costs a slot.
+Memory is the tighter dimension: a cluster-wide daemonset gaining ~2 GiB of requests
+stops a sandbox fitting at all, which the smoke test's live packing check catches.
 
-Concurrency is bounded by the `ResourceQuota` (12 slots = 4 fleet nodes), not by the
-node count: Karpenter adds a node when a task pod is pending and takes it back when the
+Concurrency is bounded by the dispatcher's ceiling, 3 replicas x `MAX_CONCURRENT_TASKS`
+20 = 60 tasks, not by the node count. The `ResourceQuota` is sized for 60
+tasks at the largest slot plus the standing pods (its comment shows the arithmetic), so a
+caller over the ceiling always gets the dispatcher's 429, never a pod the quota refuses;
+`scripts/test_generate_sizes.py` fails when a bigger size or more replicas outgrow it.
+Karpenter adds a node when a task pod is pending and takes it back when the
 node empties. The trade is latency — a request that has to wait for a new node pays
 1–2 minutes before the task starts.
 
@@ -698,7 +764,7 @@ Background: [Securing Amazon Bedrock cross-Region inference](https://aws.amazon.
 
 ## The task-pod contract, and adding a volume
 
-`kubernetes/base/sandbox-template.yaml` is every task pod, and
+`scripts/sandbox-template.yaml.tpl` is every task pod (one rendered copy per size), and
 `kubernetes/base/admissionpolicy.yaml` restates the same contract in CEL so the API
 server rejects a pod that does not match it — plus a policy bounding what the dispatcher
 may put in a claim. The copies are deliberately redundant;
@@ -730,7 +796,9 @@ token for the dispatcher; the task pod holds no credential at all. It also runs 
 through this module's GitHub Action (`action/`), referenced from GitHub by full path. A
 last task runs under `osdc-integration-test-claude-code` (`harness: claude-code`): Claude
 Code reads the checkout and returns `execution_file` and a `--json-schema` structured
-output.
+output. Another task under the same manifest has Claude Code spawn two sub-agents with the
+`Agent` tool, as pytorch's PR review does. The check requires both to have run and read the
+checkout, and no `Bash` call to have run, and warns if they were not launched together.
 
 ## Dispatcher shutdown
 
@@ -762,6 +830,14 @@ surge can stall the rollout; an existing Claim whose Pod cannot be created can l
 its caller waiting until the task deadline. Use a low-load rollout window;
 shared-capacity coordination is a separate follow-up.
 
+The upstream size generator and quota tests cover 60 tasks plus standing Pods and
+their surge. They do not reserve capacity for unfinished tasks on terminating old
+dispatchers while new replicas admit work, or for the interval between Claim deletion
+and actual Pod removal. Keep those upstream checks; they do not promise full-load
+lossless rolling updates. The task Pod's `karpenter.sh/do-not-disrupt` annotation protects
+against voluntary disruption; it does not replace the automatic all-node recycle skip
+below, nor make explicit NodeClaim deletion a safe delivery operation.
+
 The bounded audit acknowledgement is required before starting a worker. Audit lines
 identify a completed authorization check (including the pinned manifest commit, when
 present), with `execution pending`; they are not execution or acceptance receipts.
@@ -778,6 +854,12 @@ between drain-capable versions do not require globally pausing submitters: other
 replicas can continue serving. This assumes task Pods, proxies, credentials, network
 and callers remain available. Updating those dependencies together, forcing node
 deletion or rotating tokens requires separately planned maintenance.
+
+The one-time migration from the fixed `sandbox-task` pool to per-size pools also
+requires finishing outstanding Claims and collecting responses before deploying:
+`deploy.sh` removes the legacy pool and template after the new replicas become Ready.
+A drain-capable legacy dispatcher still uses that pool; new readiness does not prove
+that every old pending Claim has obtained its Sandbox.
 
 `rollout status` and new Pod readiness are availability checks, not proof that old
 responses arrived. Full `just deploy` skips configured automatic all-node recycling

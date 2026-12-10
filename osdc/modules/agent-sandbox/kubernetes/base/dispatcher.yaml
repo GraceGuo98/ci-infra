@@ -9,8 +9,8 @@
 # so it must not share nodes with the untrusted work it launches. It never clones and
 # never prompts a model — those only ever happen inside a task pod.
 #
-# __DISPATCHER_IMAGE__ is substituted by deploy.sh. The task pod's image, region and model
-# are in sandbox-template.yaml.
+# __DISPATCHER_IMAGE__ and __SIZES_SHA256__ are substituted by deploy.sh. The task pod's
+# image, region and model are in scripts/sandbox-template.yaml.tpl.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -20,9 +20,12 @@ metadata:
     osdc.io/module: agent-sandbox
     app: sandbox-dispatcher
 spec:
-  # Two, so a rolling update doesn't take the entry point away. MAX_CONCURRENT_TASKS is
-  # per replica (2 x 6 = 12), which is what the namespace ResourceQuota is sized for.
-  replicas: 2
+  # Three, one per base node (the anti-affinity below spreads them, and the staging
+  # clusters have 3 base nodes), so a rolling update doesn't take the entry point away.
+  # MAX_CONCURRENT_TASKS is per replica: 3 x 20 = 60 tasks of any size is the sandbox's
+  # ceiling (twice the peak-hour count of concurrent PR review and GreenLight jobs), which
+  # the namespace ResourceQuota is sized for (scripts/test_generate_sizes.py pins both).
+  replicas: 3
   # Progress deadline, not a bound on when old terminating Pods finish draining.
   progressDeadlineSeconds: 5100
   strategy:
@@ -38,6 +41,10 @@ spec:
       labels:
         app: sandbox-dispatcher
         osdc.io/module: agent-sandbox
+      # The digest of the sandbox-sizes ConfigMap's sizes.json, substituted by deploy.sh:
+      # the dispatcher reads the sizes once at startup, so a changed size rolls it.
+      annotations:
+        osdc.io/sizes-sha256: "__SIZES_SHA256__"
     spec:
       serviceAccountName: sandbox-dispatcher
       # Covers the application's 38-minute deadline, the preStop hook and scheduling
@@ -96,8 +103,10 @@ spec:
               value: "git-proxy.ai-sandbox.svc.cluster.local:8081"
             - name: SANDBOXD_TOKEN_FILE
               value: /var/run/secrets/sandboxd/token
+            # Also this replica's memory guard: it holds up to 40 MiB of a task's files
+            # (manifest.py ceilings), and 20 x 40 MiB fits the 1Gi limit below.
             - name: MAX_CONCURRENT_TASKS
-              value: "6"
+              value: "20"
             # 2100s task deadline plus upload, file RPC, cleanup and response headroom.
             # This is a bounded best effort, not recovery for a task exceeding it.
             - name: DRAIN_TIMEOUT_SECONDS
@@ -124,6 +133,11 @@ spec:
             # the generated ConfigMap, which rolls this Deployment.
             - name: agent-capabilities
               mountPath: /etc/agent-sandbox/capabilities
+              readOnly: true
+            # The sandbox sizes (dispatcher/sizes.py), read once at startup; the
+            # osdc.io/sizes-sha256 annotation above rolls the pod when they change.
+            - name: sandbox-sizes
+              mountPath: /etc/agent-sandbox/sizes
               readOnly: true
             # The token task pods' sandboxd accepts (they hold only its digest). A volume,
             # not env, so a rotation reaches the running dispatcher.
@@ -162,7 +176,7 @@ spec:
               ephemeral-storage: "1Gi"
             limits:
               cpu: "500m"
-              memory: "512Mi"
+              memory: "1Gi"
               ephemeral-storage: "1Gi"
       volumes:
         - name: oidc-jwks
@@ -171,6 +185,9 @@ spec:
         - name: agent-capabilities
           configMap:
             name: agent-capabilities
+        - name: sandbox-sizes
+          configMap:
+            name: sandbox-sizes
         - name: sandboxd-token
           secret:
             secretName: sandboxd-token

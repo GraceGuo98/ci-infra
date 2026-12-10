@@ -3,7 +3,7 @@
 Stdlib-only, so nothing needs stubbing: the dispatcher runs against a fake Kubernetes
 API on a real socket, and its HTTP surface is driven over a real socket too. The fake
 API records the claims created, and sandboxd is replaced by a recorder of the calls made
-to it. The task pod itself is asserted from sandbox-template.yaml — it is the security
+to it. The task pod itself is asserted from the default size's rendered template — it is the security
 boundary for every task pod (gVisor, no token, capped disk).
 
 One file for four modules, deliberately: these are the same assertions the single-file
@@ -18,6 +18,7 @@ import json
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -39,14 +40,19 @@ import sandboxd_files
 import tasks
 import test_authorize
 import test_oidc
+import test_sizes
 import yaml
 
 GIT_PROXY_MANIFEST = Path(__file__).resolve().parent.parent / "kubernetes" / "base" / "git-proxy.yaml"
-TEMPLATE_MANIFEST = Path(__file__).resolve().parent.parent / "kubernetes" / "base" / "sandbox-template.yaml"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import generate_sizes  # noqa: E402
 
 
 def _manifests():
-    return {d["kind"]: d for d in yaml.safe_load_all(TEMPLATE_MANIFEST.read_text())}
+    """The default size's template and pool, as generate_sizes renders them for deploy.sh."""
+    defs = [d for d in generate_sizes.load_defs() if d.name == manifest.DEFAULT_SIZE]
+    objects, _sizes_json = generate_sizes.render(defs)
+    return {d["kind"]: d for d in yaml.safe_load_all(objects)}
 
 
 def _template_pod():
@@ -214,6 +220,26 @@ class TestTaskTemplate:
     def test_runs_under_gvisor_on_the_sandbox_fleet(self):
         assert _template_pod()["spec"]["runtimeClassName"] == "gvisor"
 
+    def test_pods_are_never_disrupted(self):
+        """Karpenter drift (an AMI rebuild, a NodePool edit) or expiry would otherwise
+        drain a node under a running task; runner pods carry the same annotation."""
+        annotations = _template_pod()["metadata"]["annotations"]
+        assert annotations["karpenter.sh/do-not-disrupt"] == "true"
+
+    def test_pods_use_bin_pack_scheduler(self):
+        """Fill the fullest node first, as runner pods do: the fleet only removes empty
+        nodes, and the default scheduler spreads pods so nodes rarely empty."""
+        assert _template_pod()["spec"]["schedulerName"] == "bin-pack-scheduler"
+
+    def test_pod_picks_its_fleet(self):
+        """The gvisor RuntimeClass only keeps a pod on gVisor nodes; the pod names its own
+        fleet, as a runner pod does, and must tolerate that fleet's taint to land there."""
+        spec = _template_pod()["spec"]
+        assert spec["nodeSelector"] == {"node-fleet": "ai-sandbox"}
+        assert {"key": "node-fleet", "operator": "Equal", "value": "ai-sandbox", "effect": "NoSchedule"} in spec[
+            "tolerations"
+        ]
+
     def test_task_pod_gets_no_kubernetes_identity(self):
         """The dispatcher holds the RBAC; a task pod that could reach the API server
         would hand the untrusted side the ability to create its own pods."""
@@ -266,6 +292,7 @@ class TestTaskTemplate:
             "AWS_REGION",
             "SIGV4_PROXY",
             "BEDROCK_DEFAULT_MODEL_ID",
+            "SANDBOX_SIZE",
         }
         assert all("valueFrom" not in e for e in container["env"])
         assert "envFrom" not in container
@@ -405,6 +432,7 @@ class TestGitProxy:
             "SIGV4_PROXY",
             "GIT_PROXY",  # an ADDRESS. The credential stays in the proxy.
             "BEDROCK_DEFAULT_MODEL_ID",
+            "SANDBOX_SIZE",  # the size's name, from its template
             "SANDBOX_TRUSTED_FILES",  # repository paths from the manifest, no content
             "SANDBOX_HARNESS",  # the manifest's harness name
             "SANDBOX_HARNESS_ARGS",  # the caller's harness arguments, checked by harness.py
@@ -572,17 +600,19 @@ class TestClaim:
         """Nothing about the task is in it, and a forgotten claim lasts the deadline plus
         a minute — a pending pod has no deadline of its own, so this bounds its quota."""
         now = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
-        claim = kube.claim_manifest("abc123abc123", now=now)
+        claim = kube.claim_manifest("abc123abc123", "l-x86iavx512-6-11", now=now)
         assert claim["metadata"]["name"] == "sandbox-task-abc123abc123"
+        assert claim["metadata"]["labels"]["osdc.io/sandbox-size"] == "l-x86iavx512-6-11"
         shutdown = now + datetime.timedelta(seconds=kube.TASK_DEADLINE_S + kube.CLAIM_GRACE_S)
         assert claim["spec"] == {
-            "warmPoolRef": {"name": kube.WARM_POOL},
+            "warmPoolRef": {"name": "sandbox-l-x86iavx512-6-11"},
             "lifecycle": {"shutdownTime": shutdown.strftime("%Y-%m-%dT%H:%M:%SZ"), "shutdownPolicy": "Delete"},
         }
         assert kube.CLAIM_GRACE_S <= 120
 
     def test_the_pool_is_the_one_deployed(self):
-        assert _manifests()["SandboxWarmPool"]["metadata"]["name"] == kube.WARM_POOL
+        claim = kube.claim_manifest("abc123abc123", manifest.DEFAULT_SIZE)
+        assert _manifests()["SandboxWarmPool"]["metadata"]["name"] == claim["spec"]["warmPoolRef"]["name"]
 
     def test_a_ready_claim_without_a_pod_ip_is_still_pending(self, fake_k8s):
         fake_k8s["claim_status"] = {"conditions": [{"type": "Ready", "status": "True"}]}
@@ -1123,14 +1153,40 @@ class TestServerShape:
         with pytest.raises(http_api.manifest.ManifestError):
             entrypoint.main()
 
-    def test_manifests_are_loaded_once(self, monkeypatch):
+    def test_startup_fails_without_sizes_file(self, monkeypatch, tmp_path):
+        """No sizes means no pool to claim from; crashlooping says why."""
         monkeypatch.setattr(http_api, "_MANIFESTS", None)
+        monkeypatch.setattr(http_api.sizes, "SIZES_FILE", tmp_path / "sizes.json")
+        monkeypatch.setattr(
+            http_api.manifest, "MANIFEST_DIR", test_authorize.MODULE / "kubernetes" / "base" / "capabilities"
+        )
+        with pytest.raises(http_api.sizes.SizesError):
+            http_api.manifests()
+
+    def test_startup_fails_when_a_manifest_names_an_unknown_size(self, monkeypatch, tmp_path):
+        """A size with no pool would fail every one of that manifest's tasks."""
+        path = tmp_path / "sizes.json"
+        path.write_text('{"l-other-1-2": {"pool": "sandbox-l-other-1-2", "vcpu": 1, "memory": "2Gi", "gpu": 0}}')
+        monkeypatch.setattr(http_api, "_MANIFESTS", None)
+        monkeypatch.setattr(http_api.sizes, "SIZES_FILE", path)
+        monkeypatch.setattr(
+            http_api.manifest, "MANIFEST_DIR", test_authorize.MODULE / "kubernetes" / "base" / "capabilities"
+        )
+        with pytest.raises(http_api.manifest.ManifestError, match=manifest.DEFAULT_SIZE):
+            http_api.manifests()
+
+    def test_manifests_are_loaded_once(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(http_api, "_MANIFESTS", None)
+        monkeypatch.setattr(http_api.sizes, "SIZES_FILE", test_sizes.write_generated(tmp_path / "sizes.json"))
         monkeypatch.setattr(
             http_api.manifest, "MANIFEST_DIR", test_authorize.MODULE / "kubernetes" / "base" / "capabilities"
         )
         first = http_api.manifests()
         assert http_api.manifests() is first
         assert "ciforge-experiments" in first
+        # A delegating manifest has no size of its own and must not stop startup; the
+        # size of the file it delegates to is checked per request (authorize._pinned).
+        assert isinstance(first["ciforge-pinned"], http_api.manifest.Delegation)
 
     def test_binds_ipv6(self):
         """A default AF_INET listener binds 0.0.0.0 and is unreachable on the IPv6-only
@@ -1436,6 +1492,40 @@ class TestPinnedManifestSurface:
             self._open(f"{server}/run", self._token(signed), {"manifest": "ciforge-pinned/absent", "task": "x"})
         assert exc.value.code == 403
         assert "GitHub answered 404 for .github/agent-sandbox/absent.yaml" in json.loads(exc.value.read())["error"]
+
+    @pytest.mark.parametrize("wait", [True, False])
+    def test_unknown_pinned_size_is_refused_before_slot_audit_or_claim(
+        self, server, signed, ciforge, fake_k8s, monkeypatch, tmp_path, capfd, wait
+    ):
+        monkeypatch.setattr(http_api.sizes, "SIZES_FILE", test_sizes.write_generated(tmp_path / "sizes.json"))
+        original_fetch = ciforge.fetch_file
+
+        def unknown_size(repo, sha, path):
+            return original_fetch(repo, sha, path).replace(
+                b"repos: [pytorch/pytorch]\n", b"repos: [pytorch/pytorch]\n  size: unknown-size\n"
+            )
+
+        admissions = []
+        original_start = tasks.start_task
+
+        def start(*args, **kwargs):
+            admissions.append(args)
+            return original_start(*args, **kwargs)
+
+        monkeypatch.setattr(ciforge, "fetch_file", unknown_size)
+        monkeypatch.setattr(tasks, "start_task", start)
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            self._open(
+                f"{server}/run",
+                self._token(signed),
+                {"manifest": "ciforge-pinned/probe", "task": "hello", "wait": wait},
+            )
+        assert exc.value.code == 403
+        assert "unknown-size" in json.loads(exc.value.read())["error"]
+        assert admissions == []
+        assert fake_k8s["claims"] == []
+        assert tasks.slots_in_use() == 0
+        assert "authorization checked for" not in capfd.readouterr().out
 
     def test_an_unreadable_pinned_file_is_502_on_run_and_status(self, server, signed, ciforge, monkeypatch):
         def down(repo, sha, path):

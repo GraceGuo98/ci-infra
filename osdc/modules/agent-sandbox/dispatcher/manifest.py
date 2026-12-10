@@ -48,11 +48,11 @@ RUNNER_ENVIRONMENTS = frozenset({"self-hosted", "github-hosted"})
 MAX_EFFECT_BYTES = 65536
 # What a manifest may raise its input-file limits to. The dispatcher holds a task's inputs
 # in memory from the upload until they are written to the pod, one task per slot, so the
-# ceiling times MAX_CONCURRENT_TASKS (6) must stay well inside its 512Mi limit.
+# ceiling times MAX_CONCURRENT_TASKS (20) must stay inside its 1Gi limit.
 MAX_INPUT_FILES_CEILING = 256
 MAX_INPUT_BYTES_CEILING = 8 * 1024 * 1024
 # The same for a task's output files, which the dispatcher holds from the end of the run
-# until the /run response is sent: 6 x (8 + 32) MiB stays far inside 512Mi.
+# until the /run response is sent: 20 x (8 + 32) MiB = 800 MiB stays inside 1Gi.
 MAX_OUTPUT_BYTES_CEILING = 32 * 1024 * 1024
 # Trusted files: a path in the cloned repository, and where under the task's home it goes.
 # Plain components only, so neither side can climb out of where it belongs.
@@ -60,6 +60,8 @@ MAX_OUTPUT_BYTES_CEILING = 32 * 1024 * 1024
 # most a manifest may set (about 35 minutes, the time PR review allows a review). kube.TASK_DEADLINE_S, the sandboxd and claim ceiling, must
 # be at least the maximum.
 DEFAULT_DEADLINE_S = 900
+# The sandbox size (defs/<size>.yaml) a manifest's tasks run on unless it names another.
+DEFAULT_SIZE = "l-x86iavx512-6-11"
 MAX_DEADLINE_S = 2100
 # The agent harness a task runs (sandbox.harness): the built-in loop or Claude Code.
 HARNESSES = frozenset({"builtin", "claude-code"})
@@ -165,6 +167,8 @@ class Manifest:
     # the caller's (sandbox.harness_args).
     harness: str = "builtin"
     harness_args: tuple[str, ...] = ()
+    # The sandbox size its tasks run on; the dispatcher refuses to start if it has no pool.
+    size: str = DEFAULT_SIZE
 
 
 @dataclass(frozen=True)
@@ -370,7 +374,16 @@ def parse(document, expected_name: str) -> Manifest | Delegation:
     sandbox = _mapping(
         top["sandbox"],
         f"{name}.sandbox",
-        {"repos", "input_files", "output_files", "trusted_files", "deadline_seconds", "harness", "harness_args"},
+        {
+            "repos",
+            "input_files",
+            "output_files",
+            "trusted_files",
+            "deadline_seconds",
+            "harness",
+            "harness_args",
+            "size",
+        },
         {"repos"},
     )
     input_limits = _input_limits(sandbox.get("input_files", {}), f"{name}.sandbox.input_files")
@@ -379,6 +392,8 @@ def parse(document, expected_name: str) -> Manifest | Delegation:
     deadline = sandbox.get("deadline_seconds", DEFAULT_DEADLINE_S)
     if isinstance(deadline, bool) or not isinstance(deadline, int) or not 300 <= deadline <= MAX_DEADLINE_S:
         raise ManifestError(f"{name}.sandbox.deadline_seconds: must be an integer in 300..{MAX_DEADLINE_S}")
+    # The size's def name (defs/<size>.yaml); whether it has a pool is checked at startup.
+    size = _string(sandbox.get("size", DEFAULT_SIZE), f"{name}.sandbox.size", NAME_RE)
     harness_name = _string(sandbox.get("harness", "builtin"), f"{name}.sandbox.harness")
     if harness_name not in HARNESSES:
         raise ManifestError(f"{name}.sandbox.harness: must be one of {sorted(HARNESSES)}")
@@ -419,6 +434,7 @@ def parse(document, expected_name: str) -> Manifest | Delegation:
         deadline_s=deadline,
         harness=harness_name,
         harness_args=harness_args,
+        size=size,
     )
 
 

@@ -53,11 +53,72 @@ class TestAgentSandboxNodePool:
             f"NoSchedule taint; got {taints}."
         )
 
+    def test_nodes_carry_the_gvisor_label(self, nodepool: dict) -> None:
+        """The gvisor RuntimeClass pins task pods to this label, so a node without it can
+        never run a task, and a node with it must have runsc."""
+        labels = nodepool["spec"]["template"]["metadata"].get("labels", {})
+        assert labels.get("osdc.io/runtime") == "gvisor", (
+            f"NodePool '{nodepool['metadata']['name']}' must label its nodes osdc.io/runtime=gvisor; got {labels}."
+        )
+
+    def test_only_empty_nodes_are_removed(self, nodepool: dict) -> None:
+        """Consolidating an underutilized node would evict the tasks on it."""
+        policy = nodepool["spec"]["disruption"]["consolidationPolicy"]
+        assert policy == "WhenEmpty", (
+            f"NodePool '{nodepool['metadata']['name']}' must consolidate only empty nodes, got {policy!r}."
+        )
+
     def test_module_label(self, nodepool: dict) -> None:
         labels = nodepool["metadata"].get("labels", {})
         assert labels.get("osdc.io/module") == MODULE_LABEL, (
             f"NodePool '{nodepool['metadata']['name']}' must be labeled osdc.io/module={MODULE_LABEL}; got {labels}."
         )
+
+
+# How many 6 vCPU / 11 GiB sandboxes each instance type must hold (defs/ai-sandbox.yaml's
+# sizing notes; the task pod in modules/agent-sandbox kubernetes/base/sandbox-template.yaml).
+TASK_SLOT = (6000, 11 * 1024)  # millicores, MiB
+TASKS_PER_NODE = {"c7a.2xlarge": 1}
+
+
+def _millicores(value: str) -> int:
+    return int(value[:-1]) if value.endswith("m") else int(float(value) * 1000)
+
+
+def _mib(value: str) -> int:
+    units = {"Ki": 1 / 1024, "Mi": 1, "Gi": 1024}
+    for suffix, factor in units.items():
+        if value.endswith(suffix):
+            return int(float(value[: -len(suffix)]) * factor)
+    return int(value) // (1024 * 1024)
+
+
+class TestLivePacking:
+    def test_live_node_fits_its_slots(self) -> None:
+        """A live node is the truth. Allocatable less the requests of the daemonset pods
+        actually on the node must still hold the sandbox the fleet was sized for — a
+        daemonset gaining memory fails here before task pods stop scheduling."""
+        nodes = run_kubectl(["get", "nodes", "-l", "node-fleet=ai-sandbox"])["items"]
+        if not nodes:
+            pytest.skip("no ai-sandbox node is running to measure")
+        for node in nodes:
+            name = node["metadata"]["name"]
+            instance_type = node["metadata"]["labels"]["node.kubernetes.io/instance-type"]
+            pods = run_kubectl(["get", "pods", "-A", "--field-selector", f"spec.nodeName={name}"])["items"]
+            cpu = _millicores(node["status"]["allocatable"]["cpu"])
+            mem = _mib(node["status"]["allocatable"]["memory"])
+            for pod in pods:
+                if not any(o.get("kind") == "DaemonSet" for o in pod["metadata"].get("ownerReferences", [])):
+                    continue
+                for container in pod["spec"]["containers"]:
+                    requests = container.get("resources", {}).get("requests", {})
+                    cpu -= _millicores(requests.get("cpu", "0"))
+                    mem -= _mib(requests.get("memory", "0"))
+            slots = min(cpu // TASK_SLOT[0], mem // TASK_SLOT[1])
+            assert slots >= TASKS_PER_NODE[instance_type], (
+                f"{name} ({instance_type}) leaves {cpu}m / {mem} MiB after daemonsets: {slots} "
+                f"tasks, not {TASKS_PER_NODE[instance_type]}. Redo the sizing in defs/ai-sandbox.yaml."
+            )
 
 
 class TestAgentSandboxNodeClass:

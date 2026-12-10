@@ -638,6 +638,11 @@ def test_production_shutdown_budgets_and_probes(rendered, monkeypatch):
     pod = deployment["template"]["spec"]
     container = pod["containers"][0]
     env = {v["name"]: v.get("value") for v in container["env"]}
+    # Preserve the new upstream size/capacity contract alongside the drain overlay.
+    assert deployment["replicas"] == 3
+    assert env["MAX_CONCURRENT_TASKS"] == "20"
+    assert container["resources"]["limits"]["memory"] == "1Gi"
+    assert {m["name"]: m["mountPath"] for m in container["volumeMounts"]}["sandbox-sizes"] == "/etc/agent-sandbox/sizes"
     drain = int(env["DRAIN_TIMEOUT_SECONDS"])
     settle = int(env["DRAIN_SETTLE_SECONDS"])
     monkeypatch.delenv("DRAIN_TIMEOUT_SECONDS", raising=False)

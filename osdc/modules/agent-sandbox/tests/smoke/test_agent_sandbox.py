@@ -16,7 +16,9 @@ only place the admission policy's CEL is actually evaluated.
 from __future__ import annotations
 
 import datetime
+import json
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -25,6 +27,15 @@ from helpers import DEFAULT_TIMEOUT, assert_deployment_ready, filter_deployments
 pytestmark = [pytest.mark.live]
 
 NAMESPACE = "ai-sandbox"
+# The sandbox sizes, from the defs deploy.sh renders (scripts/generate_sizes.py).
+SIZE_DEFS = {
+    d["sandbox"]["name"]: d["sandbox"]
+    for d in (
+        yaml.safe_load(p.read_text()) for p in sorted((Path(__file__).resolve().parents[2] / "defs").glob("*.yaml"))
+    )
+}
+DEFAULT_SIZE = "l-x86iavx512-6-11"
+DEFAULT_POOL = f"sandbox-{DEFAULT_SIZE}"
 DISPATCHER = f"system:serviceaccount:{NAMESPACE}:sandbox-dispatcher"
 IRSA_KEY = "eks.amazonaws.com/role-arn"
 PROXY_PORT = 8080
@@ -55,13 +66,18 @@ class TestAgentSandboxRuntimeClass:
         rc = run_kubectl(["get", "runtimeclass", "gvisor"])
         assert rc["handler"] == "runsc", f"gvisor RuntimeClass must use handler 'runsc', got {rc.get('handler')!r}."
 
-    def test_gvisor_pins_sandbox_fleet(self) -> None:
-        """scheduling.nodeSelector must pin agent pods to the ai-sandbox fleet so
-        they can only land on nodes that actually have the runsc handler."""
+    def test_gvisor_pins_gvisor_nodes(self) -> None:
+        """scheduling.nodeSelector must pin agent pods to nodes labelled
+        osdc.io/runtime=gvisor, the ones that actually have the runsc handler. The fleet
+        itself is the pod's own choice (its node-fleet selector and toleration), so the
+        class tolerates no node-fleet taint."""
         rc = run_kubectl(["get", "runtimeclass", "gvisor"])
-        node_selector = rc.get("scheduling", {}).get("nodeSelector", {})
-        assert node_selector.get("node-fleet") == "ai-sandbox", (
-            f"gvisor RuntimeClass must pin node-fleet=ai-sandbox, got {node_selector!r}."
+        scheduling = rc.get("scheduling", {})
+        assert scheduling.get("nodeSelector") == {"osdc.io/runtime": "gvisor"}, (
+            f"gvisor RuntimeClass must pin osdc.io/runtime=gvisor, got {scheduling.get('nodeSelector')!r}."
+        )
+        assert not [t for t in scheduling.get("tolerations", []) if t.get("key") == "node-fleet"], (
+            f"gvisor RuntimeClass must not tolerate a node-fleet taint, got {scheduling.get('tolerations')!r}."
         )
 
 
@@ -168,6 +184,11 @@ class TestTaskAdmissionPolicy:
         result = self._server_dry_run(self._task_pod("admission-probe-good"))
         assert result.returncode == 0, f"a compliant task pod was rejected: {result.stderr.strip()}"
 
+    def test_a_task_pod_on_bin_pack_scheduler_is_admitted(self) -> None:
+        """The task template names bin-pack-scheduler, so the policy must let it through."""
+        result = self._server_dry_run(self._task_pod("admission-probe-bin-pack", schedulerName="bin-pack-scheduler"))
+        assert result.returncode == 0, f"a task pod on bin-pack-scheduler was rejected: {result.stderr.strip()}"
+
     # Each violation is chosen so that NOTHING ELSE in the admission chain would reject
     # it first: no `runtimeClassName: runc` (there is no runc RuntimeClass to resolve, so
     # the RuntimeClass admission plugin would answer before this policy did), and an
@@ -181,6 +202,7 @@ class TestTaskAdmissionPolicy:
             ("a mounted token", {"automountServiceAccountToken": True}),
             ("a volume", {"volumes": [{"name": "scratch", "emptyDir": {}}]}),
             ("a pinned nodeName", {"nodeName": "ip-10-0-0-1.ec2.internal"}),
+            ("another scheduler", {"schedulerName": "my-scheduler"}),
             # The two rules whose CEL is not a shape already proven by the cases above: a
             # map-keyed `all`, and a bound on a field the API server defaults. Both are
             # unevaluated until something here denies with them.
@@ -235,8 +257,9 @@ class TestClaimAdmissionPolicy:
     def _dry_run_as_dispatcher(self, name: str, **spec_overrides: object) -> subprocess.CompletedProcess:
         # Expires well inside the policy's 3600s cap on a claim's life, as the dispatcher's do.
         shutdown = datetime.datetime.now(datetime.UTC) + datetime.timedelta(minutes=15)
+        labels = spec_overrides.pop("labels", {"osdc.io/sandbox-size": DEFAULT_SIZE})
         spec: dict = {
-            "warmPoolRef": {"name": "sandbox-task"},
+            "warmPoolRef": {"name": DEFAULT_POOL},
             "lifecycle": {"shutdownTime": shutdown.strftime("%Y-%m-%dT%H:%M:%SZ"), "shutdownPolicy": "Delete"},
         }
         spec.update(spec_overrides)
@@ -245,7 +268,7 @@ class TestClaimAdmissionPolicy:
             {
                 "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
                 "kind": "SandboxClaim",
-                "metadata": {"name": name, "namespace": NAMESPACE},
+                "metadata": {"name": name, "namespace": NAMESPACE, **({"labels": labels} if labels else {})},
                 "spec": spec,
             }
         )
@@ -285,6 +308,8 @@ class TestClaimAdmissionPolicy:
         ("case", "overrides"),
         [
             ("another pool", {"warmPoolRef": {"name": "admission-probe"}}),
+            ("pool of another size", {"warmPoolRef": {"name": "sandbox-another-size"}}),
+            ("no size label", {"labels": None}),
             ("baked-in env", {"env": [{"name": "SANDBOX_REPO", "value": "pytorch/pytorch"}]}),
             ("no expiry", {"lifecycle": None}),
             ("expiry too far out", {"lifecycle": {"shutdownTime": "2099-01-01T00:00:00Z", "shutdownPolicy": "Delete"}}),
@@ -463,16 +488,62 @@ class TestAgentSandboxController:
         run_kubectl(["get", "crd", crd])
 
 
+class TestSizes:
+    """Every size def is deployed as its own template and warm pool, and the dispatcher's
+    list of sizes matches the defs."""
+
+    @pytest.mark.parametrize("name", sorted(SIZE_DEFS))
+    def test_each_size_has_its_template_and_pool(self, name: str) -> None:
+        size = SIZE_DEFS[name]
+        template = run_kubectl(["get", "sandboxtemplate", f"sandbox-{name}"], namespace=NAMESPACE)
+        pod = template["spec"]["podTemplate"]
+        container = pod["spec"]["containers"][0]
+        expected = {"cpu": str(size["vcpu"]), "memory": size["memory"], "ephemeral-storage": f"{size['disk_size']}Gi"}
+        assert container["resources"] == {"requests": expected, "limits": expected}
+        assert pod["metadata"]["labels"]["osdc.io/sandbox-size"] == name
+        assert pod["spec"]["schedulerName"] == "bin-pack-scheduler"
+        assert pod["spec"]["nodeSelector"] == {"node-fleet": size["node_fleet"]}
+        toleration = {"key": "node-fleet", "operator": "Equal", "value": size["node_fleet"], "effect": "NoSchedule"}
+        assert toleration in pod["spec"]["tolerations"]
+        pool = run_kubectl(["get", "sandboxwarmpool", f"sandbox-{name}"], namespace=NAMESPACE)
+        assert pool["spec"]["sandboxTemplateRef"]["name"] == f"sandbox-{name}"
+
+    def test_the_dispatcher_knows_every_size(self) -> None:
+        configmap = run_kubectl(["get", "configmap", "sandbox-sizes"], namespace=NAMESPACE)
+        assert set(json.loads(configmap["data"]["sizes.json"])) == set(SIZE_DEFS)
+
+    def test_old_sandbox_task_pool_is_gone(self) -> None:
+        """The single pool from before sizes. deploy.sh deletes it; a leftover would keep
+        serving a template nothing claims from, and hide a broken cleanup."""
+        pools = run_kubectl(["get", "sandboxwarmpools"], namespace=NAMESPACE)["items"]
+        assert "sandbox-task" not in {p["metadata"]["name"] for p in pools}
+
+
 class TestTaskTemplate:
     """The task pod as the controller will build it: sandboxd in the task image."""
 
     def _container(self) -> dict:
-        template = run_kubectl(["get", "sandboxtemplate", "sandbox-task"], namespace=NAMESPACE)
+        template = run_kubectl(["get", "sandboxtemplate", DEFAULT_POOL], namespace=NAMESPACE)
         return template["spec"]["podTemplate"]["spec"]["containers"][0]
 
     def test_the_warm_pool_serves_the_template(self) -> None:
-        pool = run_kubectl(["get", "sandboxwarmpool", "sandbox-task"], namespace=NAMESPACE)
-        assert pool["spec"]["sandboxTemplateRef"]["name"] == "sandbox-task"
+        pool = run_kubectl(["get", "sandboxwarmpool", DEFAULT_POOL], namespace=NAMESPACE)
+        assert pool["spec"]["sandboxTemplateRef"]["name"] == DEFAULT_POOL
+
+    def test_nothing_runs_while_idle(self) -> None:
+        """No warm pods: every task pod belongs to a claim, so its claim's shutdownTime
+        bounds how long it can hold a node."""
+        for name in SIZE_DEFS:
+            pool = run_kubectl(["get", "sandboxwarmpool", f"sandbox-{name}"], namespace=NAMESPACE)
+            assert pool["spec"]["replicas"] == 0, f"warm pool sandbox-{name} keeps pods running while idle."
+
+    def test_running_tasks_are_never_disrupted(self) -> None:
+        for name in SIZE_DEFS:
+            template = run_kubectl(["get", "sandboxtemplate", f"sandbox-{name}"], namespace=NAMESPACE)
+            annotations = template["spec"]["podTemplate"].get("metadata", {}).get("annotations", {})
+            assert annotations.get("karpenter.sh/do-not-disrupt") == "true", (
+                f"sandbox-{name} task pods must carry karpenter.sh/do-not-disrupt=true, got {annotations!r}."
+            )
 
     def test_template_is_substituted(self) -> None:
         """Unsubstituted, the image rule rejects every task pod, and sandboxd accepts no
@@ -506,6 +577,13 @@ class TestAgentSandboxQuota:
         hard = rq["spec"]["hard"]
         for key in ("pods", "requests.cpu", "requests.memory", "requests.ephemeral-storage"):
             assert key in hard, f"ResourceQuota must bound {key}; got {sorted(hard)}."
+
+    def test_live_quota_is_the_one_checked_in(self) -> None:
+        """quota.yaml is what the unit tests size against the ceiling; the live one must be it."""
+        rq = run_kubectl(["get", "resourcequota", "ai-sandbox"], namespace=NAMESPACE)
+        quota_file = Path(__file__).resolve().parents[2] / "kubernetes" / "base" / "quota.yaml"
+        checked_in = next(d for d in yaml.safe_load_all(quota_file.read_text()) if d)["spec"]["hard"]
+        assert rq["spec"]["hard"] == checked_in
 
 
 class TestDispatcherRBAC:
